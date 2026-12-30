@@ -15,6 +15,7 @@ pub const backend = @import("backend/backend.zig");
 pub const data = @import("data/data.zig");
 pub const fs = @import("fs/fs.zig");
 pub const fuse = @import("fuse/fuse.zig");
+pub const webui = @import("webui/webui.zig");
 
 test {
     _ = core;
@@ -30,4 +31,5 @@ test {
     _ = data;
     _ = fs;
     _ = fuse;
+    _ = webui;
 }

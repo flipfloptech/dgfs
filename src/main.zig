@@ -425,6 +425,37 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const member_key_path = getFlag(args, "--member-key");
     const wal_dir = getFlag(args, "--wal-dir") orelse gfs.core.knobs.parseStr(env.get("GFS_WAL_DIR"));
     const read_only = hasFlag(args, "--ro");
+
+    // Parse opt-in Web UI mount options (`--webui` / `-o webui,...` / `GFS_WEBUI=1`; zero-cost when off!).
+    var webui_enabled = hasFlag(args, "--webui") or gfs.core.knobs.boolKnob("GFS_WEBUI", env);
+    var webui_bind: []const u8 = getFlag(args, "--webui-bind") orelse (gfs.core.knobs.parseStr(env.get("GFS_WEBUI_BIND")) orelse "127.0.0.1:9443");
+    var webui_ro = hasFlag(args, "--webui-ro") or gfs.core.knobs.boolKnob("GFS_WEBUI_RO", env) or read_only;
+    var webui_insecure_nonloopback = hasFlag(args, "--webui-insecure-nonloopback") or gfs.core.knobs.boolKnob("GFS_WEBUI_INSECURE_NONLOOPBACK", env);
+    var webui_token_file: ?[]const u8 = getFlag(args, "--webui-token-file");
+    var webui_uid: u32 = if (getFlag(args, "--webui-uid")) |s| try std.fmt.parseInt(u32, s, 10) else 1000;
+    var webui_gid: u32 = if (getFlag(args, "--webui-gid")) |s| try std.fmt.parseInt(u32, s, 10) else 1000;
+    if (getFlag(args, "-o")) |opts| {
+        var oit = std.mem.splitScalar(u8, opts, ',');
+        while (oit.next()) |opt| {
+            if (std.mem.eql(u8, opt, "webui")) {
+                webui_enabled = true;
+            } else if (std.mem.eql(u8, opt, "webui_ro")) {
+                webui_ro = true;
+            } else if (std.mem.eql(u8, opt, "webui_insecure_nonloopback")) {
+                webui_insecure_nonloopback = true;
+            } else if (std.mem.startsWith(u8, opt, "webui_bind=")) {
+                webui_enabled = true;
+                webui_bind = opt["webui_bind=".len..];
+            } else if (std.mem.startsWith(u8, opt, "webui_token_file=")) {
+                webui_token_file = opt["webui_token_file=".len..];
+            } else if (std.mem.startsWith(u8, opt, "webui_uid=")) {
+                webui_uid = try std.fmt.parseInt(u32, opt["webui_uid=".len..], 10);
+            } else if (std.mem.startsWith(u8, opt, "webui_gid=")) {
+                webui_gid = try std.fmt.parseInt(u32, opt["webui_gid=".len..], 10);
+            }
+        }
+    }
+
     const mountpoint = args[args.len - 1];
     if (std.mem.startsWith(u8, mountpoint, "--")) return error.InvalidArgument;
 
@@ -543,13 +574,45 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     });
     defer session.unmount();
 
-    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={}, peer={s}, wal={s})\n", .{
+    // Opt-in Embedded Web UI & Global POSIX File Manager (zero sockets/threads/RAM when disabled!).
+    var webui_auth: ?*gfs.webui.AuthManager = null;
+    defer if (webui_auth) |a| a.deinit();
+    var webui_srv: ?*gfs.webui.WebServer = null;
+    defer if (webui_srv) |s| s.deinit();
+    if (webui_enabled) {
+        const am = if (webui_token_file) |tf|
+            try gfs.webui.AuthManager.loadTokenFile(gpa, tf, webui_ro, webui_uid, webui_gid)
+        else
+            try gfs.webui.AuthManager.initBootstrap(gpa, io, webui_ro, webui_uid, webui_gid, true);
+        webui_auth = am;
+        const srv = try gfs.webui.WebServer.start(gpa, io, fs, am, &mat, .{
+            .bind_addr = webui_bind,
+            .read_only = webui_ro,
+            .insecure_nonloopback = webui_insecure_nonloopback,
+            .mountpoint = mountpoint,
+            .wal_dir = wal_dir orelse "",
+            .peer_addr = if (coherence_node) |c| c.advertise_addr else "standalone",
+            .version = build_options.train,
+            .profile = build_options.profile,
+            .member_id = member_id,
+            .principal_id = principal_id,
+        });
+        webui_srv = srv;
+        if (webui_token_file == null) {
+            try stdout.print("dgfs Web UI ready at http://{s} (bootstrap token: {s})\n", .{ srv.listen_addr_str, am.primaryBootstrapToken() });
+        } else {
+            try stdout.print("dgfs Web UI ready at http://{s} (auth: {s})\n", .{ srv.listen_addr_str, webui_token_file.? });
+        }
+    }
+
+    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={}, peer={s}, wal={s}, webui={s})\n", .{
         mountpoint,
         principal_id,
         fs.backends.items.len,
         read_only,
         if (coherence_node) |c| c.advertise_addr else "standalone",
         wal_dir orelse "off",
+        if (webui_srv) |s| s.listen_addr_str else "off",
     });
     try stdout.flush();
 
@@ -640,7 +703,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
         \\  dgfs backend <add|remove|list>   --pd <ip:port> ...
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
-        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>] [--ro] <mountpoint>
+        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>]
+        \\               [--webui | -o webui,webui_bind=...,webui_ro,webui_token_file=...] [--ro] <mountpoint>
         \\  dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--wal-dir <dir>] [--member-id <id>]
         \\  dgfs --version
         \\  dgfs --help

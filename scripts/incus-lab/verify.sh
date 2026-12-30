@@ -105,12 +105,13 @@ rm -f /tmp/dgfs-c2.key
 
 log "Cluster root pubkey: $ADMIN_PUB"
 
-# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh 10.60.0.13:7400 + NVMe WAL).
-log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh 10.60.0.13:7400 + NVMe WAL)..."
+# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh + NVMe WAL + Embedded Web UI!).
+log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh + NVMe WAL + Embedded Web UI on 10.60.0.13:9443)..."
 incus exec dgfs-client -- bash -euo pipefail -c "
 rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
 nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 \
-    --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key --wal-dir /var/lib/dgfs-wal /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+    --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key --wal-dir /var/lib/dgfs-wal \
+    -o webui,webui_bind=10.60.0.13:9443,webui_insecure_nonloopback,webui_uid=0,webui_gid=0 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -370,4 +371,104 @@ echo "$MOVE_OUT" | grep -q "cross_moves=1"
 incus exec dgfs-client2 -- grep -qx "cross-backend-local-to-rustfs" /mnt/dgfs/s3/migrate.txt
 incus exec dgfs-client  -- test ! -e /var/lib/dgfs-local/migrate.txt
 log "PASS: Cross-backend move migrated local->RustFS cleanly and removed source file!"
-log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 + RUNG 5 WAL/UPLOADPARTCOPY) PASSED!"
+
+# 12. Rung 6 LIVE EMBEDDED WEB UI & POSIX FILE MANAGER VERIFICATION (http://10.60.0.13:9443)!
+log "Testing Rung 6: Embedded Web UI SPA, auth/CSRF, live telemetry, and File Manager API on 10.60.0.13:9443..."
+WEBUI_TOKEN=$(incus exec dgfs-client -- awk '/bootstrap token:/ {gsub(/\)/, "", $NF); print $NF}' /tmp/dgfs-mount.log)
+[[ -n "$WEBUI_TOKEN" ]]
+incus exec dgfs-client2 -- python3 - "$WEBUI_TOKEN" <<'PY'
+import sys, json, urllib.request, urllib.error, http.cookiejar
+
+token = sys.argv[1]
+base = "http://10.60.0.13:9443"
+
+# 1. Embedded SPA HTML, CSS, JS served with strict security headers!
+for path, marker in [("/", "Distributed Global File System"), ("/assets/style.css", "--bg-0"), ("/assets/app.js", "EventSource")]:
+    with urllib.request.urlopen(base + path, timeout=10) as r:
+        assert r.status == 200
+        assert r.headers.get("X-Frame-Options") == "DENY"
+        assert "Content-Security-Policy" in r.headers
+        body = r.read().decode("utf-8")
+        assert marker in body, f"missing {marker} in {path}"
+print("PASS: Embedded single-binary SPA (HTML/CSS/JS) served with strict CSP + X-Frame-Options!")
+
+# 2. Unauthenticated /api/v1/stats MUST return 401!
+try:
+    urllib.request.urlopen(base + "/api/v1/stats", timeout=10)
+    raise AssertionError("FAIL: unauthenticated /api/v1/stats succeeded!")
+except urllib.error.HTTPError as e:
+    assert e.code == 401
+print("PASS: Unauthenticated /api/v1/stats refused with 401 Unauthorized!")
+
+# 3. Cookie login + CSRF enforcement!
+cj = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+login_req = urllib.request.Request(
+    base + "/api/v1/auth/login",
+    data=json.dumps({"token": token}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with opener.open(login_req, timeout=10) as r:
+    login_data = json.loads(r.read().decode())
+csrf = login_data["csrf_token"]
+assert len(csrf) == 32
+
+# Cookie mutation WITHOUT X-CSRF-Token MUST return 403!
+try:
+    bad_req = urllib.request.Request(
+        base + "/api/v1/fs/mkdir",
+        data=json.dumps({"path": "/nfs/csrf-blocked"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener.open(bad_req, timeout=10)
+    raise AssertionError("FAIL: cookie POST without CSRF succeeded!")
+except urllib.error.HTTPError as e:
+    assert e.code == 403
+print("PASS: Cookie login + X-CSRF-Token enforcement verified (403 without CSRF)!")
+
+# 4. Live telemetry JSON reports real FUSE, TiKV 1PC, WAL, UploadPartCopy, and all 3 backends!
+with opener.open(base + "/api/v1/stats", timeout=10) as r:
+    stats = json.loads(r.read().decode())
+assert stats["tripwires"]["total"] == 0, f"tripwires fired: {stats['tripwires']}"
+assert len(stats["backends"]) == 3
+assert stats["fuse"]["requests"] > 0
+print(f"PASS: Live /api/v1/stats ok (fuse_ops={stats['fuse']['requests']}, 1pc={stats['tikv']['one_pc_commits']}, backends=3, tripwires=0)")
+
+# 5. File Manager API: upload into /s3, set xattr, Range 206 download, list with backend badges!
+up_req = urllib.request.Request(
+    base + "/api/v1/fs/upload?path=%2Fs3%2Fwebui-note.txt&offset=0&truncate=1",
+    data=b"hello-from-dgfs-webui-file-manager!",
+    headers={"X-CSRF-Token": csrf},
+    method="PUT",
+)
+with opener.open(up_req, timeout=10) as r:
+    assert r.status == 200
+
+xa_req = urllib.request.Request(
+    base + "/api/v1/fs/xattr",
+    data=json.dumps({"path": "/s3/webui-note.txt", "name": "user.source", "value": "webui"}).encode(),
+    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+    method="PUT",
+)
+with opener.open(xa_req, timeout=10) as r:
+    assert r.status == 200
+
+dl_req = urllib.request.Request(base + "/api/v1/fs/download?path=%2Fs3%2Fwebui-note.txt", headers={"Range": "bytes=6-19"})
+with opener.open(dl_req, timeout=10) as r:
+    assert r.status == 206
+    assert r.read() == b"from-dgfs-webu"
+
+with opener.open(base + "/api/v1/fs/stat?path=%2Fs3%2Fwebui-note.txt", timeout=10) as r:
+    st = json.loads(r.read().decode())
+assert st["backend_name"] == "rustfs-s3"
+assert st["sync_state"] == "wal_staged"
+assert any(x["name"] == "user.source" and x["value"] == "webui" for x in st["xattrs"])
+print("PASS: Web UI File Manager upload, xattr, Range 206 download, and WAL sync badge verified!")
+PY
+
+# Verify client2 sees the Web UI uploaded file immediately over FUSE (via cross-VM encrypted WAL read)!
+incus exec dgfs-client2 -- grep -qx "hello-from-dgfs-webui-file-manager!" /mnt/dgfs/s3/webui-note.txt
+log "PASS: File uploaded via Web UI on client1 immediately readable on client2 FUSE mount!"
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 + RUNG 5 + RUNG 6 WEBUI) PASSED!"

@@ -70,6 +70,12 @@ pub const registry = [_]Knob{
     .{ .key = "GFS_WAL_DIR", .kind = .str, .default = "-", .class = .config, .doc = "Optional local NVMe WAL directory for sub-ms S3 random write durability." },
     .{ .key = "GFS_MATERIALIZE_INTERVAL_MS", .kind = .{ .int = .{ .lo = 100, .hi = MS_MAX } }, .default = "5000", .class = .config, .doc = "Background S3 UploadPartCopy materializer sweep interval in milliseconds." },
 
+    // ---- Embedded Web Management UI & File Manager (read by main.zig, webui/server.zig) ----
+    .{ .key = "GFS_WEBUI", .kind = .bool, .default = "0", .class = .switch_, .doc = "Enable opt-in embedded Web Management Console & POSIX File Manager (zero-cost when 0)." },
+    .{ .key = "GFS_WEBUI_BIND", .kind = .str, .default = "127.0.0.1:9443", .class = .config, .doc = "Listen ip:port for the embedded Web UI (non-loopback refuses plain HTTP without explicit opt-in)." },
+    .{ .key = "GFS_WEBUI_RO", .kind = .bool, .default = "0", .class = .switch_, .doc = "Read-only Web UI posture: allows observability, browsing, and downloads; refuses mutations with 403." },
+    .{ .key = "GFS_WEBUI_INSECURE_NONLOOPBACK", .kind = .bool, .default = "0", .class = .switch_, .doc = "Explicit dev/lab opt-in permitting plain HTTP Web UI on non-loopback interfaces behind a TLS proxy/VPN." },
+
     // ---- Test & fuzz harness (read by core/testkit.zig, core/fuzzkit.zig) ----
     .{ .key = "GFS_TEST_RELEASE_GATE", .kind = .harness, .default = "0", .class = .harness, .doc = "Harness: release-gate mode turning non-exempt skips into failures." },
     .{ .key = "GFS_TEST_FUZZ_REPLAY", .kind = .harness, .default = "-", .class = .harness, .doc = "Harness: file path replayed through fuzzkit.fuzz targets before corpus." },

@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>dgfs — Distributed Global File System</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 22 7.5 22 16.5 12 22 2 16.5 2 7.5 12 2"></polygon>
+            <polyline points="2 7.5 12 13 22 7.5"></polyline>
+            <line x1="12" y1="22" x2="12" y2="13"></line>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">dgfs</div>
+          <div class="brand-sub mono" id="brand-mount">/mnt/dgfs</div>
+        </div>
+      </div>
+
+      <button class="cmdk-trigger" id="btn-cmdk" title="Command Palette (Ctrl/Cmd + K)">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span>Jump or run…</span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <nav class="nav">
+        <div class="nav-label">Operations</div>
+        <button class="nav-item active" data-view="overview">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-view="files">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>File Manager</span>
+          <span class="nav-pill" id="nav-backend-count">0</span>
+        </button>
+        <button class="nav-item" data-view="backends">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <span>Backends &amp; WAL</span>
+        </button>
+        <button class="nav-item" data-view="coherence">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+          <span>TiKV &amp; Coherence</span>
+        </button>
+        <button class="nav-item" data-view="security">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>RBAC &amp; Config</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sse-status" id="sse-indicator">
+          <span class="pulse-dot"></span>
+          <span id="sse-label">Connecting…</span>
+        </div>
+        <div class="user-card" id="user-card">
+          <div class="user-avatar" id="user-avatar">U</div>
+          <div class="user-meta">
+            <div class="user-name" id="user-name">Not signed in</div>
+            <div class="user-uid mono" id="user-uid">uid=- gid=-</div>
+          </div>
+          <button class="icon-btn" id="btn-logout" title="Sign out">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title">Overview</h1>
+          <span class="badge badge-muted mono" id="mount-meta-pill">Loading…</span>
+        </div>
+        <div class="topbar-right">
+          <div id="tripwire-pill" class="tripwire-pill ok">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>0 Tripwires</span>
+          </div>
+          <button class="btn btn-subtle" id="btn-materialize-top" title="Flush WAL overlays via S3 UploadPartCopy">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span>Materialize</span>
+          </button>
+          <button class="icon-btn" id="btn-theme" title="Toggle Dark / Light theme">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: OVERVIEW -->
+        <section id="view-overview" class="view active">
+          <div id="tripwire-banner" class="alert-banner hidden"></div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">FUSE-over-io_uring</span>
+                <span class="badge badge-cyan">Live</span>
+              </div>
+              <div class="kpi-value mono" id="kpi-fuse-ops">0</div>
+              <div class="kpi-sub mono" id="kpi-fuse-sub">0 ops/s · 0 errors</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">TiKV Metadata Commits</span>
+                <span class="badge badge-emerald" id="kpi-tikv-ratio">1PC —</span>
+              </div>
+              <div class="kpi-value mono" id="kpi-tikv-total">0</div>
+              <div class="kpi-sub mono" id="kpi-tikv-sub">0 1PC · 0 Async · 0 Pessimistic</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">S3 UploadPartCopy Saved</span>
+                <span class="badge badge-violet">Zero-Copy</span>
+              </div>
+              <div class="kpi-value mono" id="kpi-partcopy">0 B</div>
+              <div class="kpi-sub mono" id="kpi-wal-sub">0 WAL fsyncs · 0 B staged</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">GPFS Tokens &amp; Locks</span>
+                <span class="badge badge-amber">Mesh</span>
+              </div>
+              <div class="kpi-value mono" id="kpi-tokens">0</div>
+              <div class="kpi-sub mono" id="kpi-locks-sub">0 recalls · 0 fcntl · 0 flock</div>
+            </div>
+          </div>
+
+          <div class="studio-grid">
+            <div class="panel chart-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Real-Time Throughput Studio</h2>
+                  <p class="muted">Rolling 60-second FUSE operations/sec &amp; peer/WAL activity via SSE</p>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><i class="dot cyan"></i>FUSE ops/s</span>
+                  <span class="legend-item"><i class="dot violet"></i>Peer &amp; TiKV/s</span>
+                </div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="live-chart"></canvas>
+              </div>
+            </div>
+
+            <div class="panel topo-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Federated Cluster Topology</h2>
+                  <p class="muted">Data-in-place routing from this client mount</p>
+                </div>
+                <span class="badge badge-emerald">Linux 7.4 io_uring</span>
+              </div>
+              <div id="topology-diagram" class="topology-wrap"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Attached Storage Backends</h2>
+                <p class="muted">Click any backend to jump straight into its native POSIX tree</p>
+              </div>
+            </div>
+            <div id="overview-backends" class="backend-mini-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: GLOBAL POSIX FILE MANAGER -->
+        <section id="view-files" class="view">
+          <div class="fm-toolbar">
+            <div class="fm-toolbar-group">
+              <button class="btn btn-primary" id="btn-fm-upload">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Upload</span>
+              </button>
+              <button class="btn btn-subtle" id="btn-fm-newfile">New File</button>
+              <button class="btn btn-subtle" id="btn-fm-mkdir">New Folder</button>
+              <input type="file" id="hidden-file-input" multiple hidden />
+            </div>
+            <div class="fm-toolbar-group">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" id="fm-filter" placeholder="Filter entries…" />
+              </div>
+              <button class="btn btn-subtle" id="btn-dual-pane" title="Toggle Dual-Pane Drag-and-Drop Cross-Backend Mode">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+                <span>Dual Pane</span>
+              </button>
+              <button class="icon-btn" id="btn-fm-refresh" title="Refresh">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="upload-progress-bar" class="upload-bar hidden">
+            <div class="upload-bar-meta">
+              <span id="upload-bar-label">Uploading…</span>
+              <span class="mono" id="upload-bar-pct">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="upload-bar-fill"></div></div>
+          </div>
+
+          <div class="fm-panes" id="fm-panes">
+            <div class="fm-pane" id="pane-0" data-pane="0">
+              <div class="pane-head">
+                <div class="breadcrumbs" id="bc-0"></div>
+                <div class="pane-shortcuts" id="shortcuts-0"></div>
+              </div>
+              <div class="pane-dropzone" id="drop-0">
+                <table class="file-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Backend</th>
+                      <th>Sync</th>
+                      <th class="num">Size</th>
+                      <th>Mode</th>
+                      <th>Owner</th>
+                      <th class="num">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-0"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="fm-pane hidden" id="pane-1" data-pane="1">
+              <div class="pane-head">
+                <div class="breadcrumbs" id="bc-1"></div>
+                <div class="pane-shortcuts" id="shortcuts-1"></div>
+              </div>
+              <div class="pane-dropzone" id="drop-1">
+                <table class="file-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Backend</th>
+                      <th>Sync</th>
+                      <th class="num">Size</th>
+                      <th>Mode</th>
+                      <th>Owner</th>
+                      <th class="num">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-1"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: BACKENDS & MATERIALIZER -->
+        <section id="view-backends" class="view">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>NVMe WAL &amp; S3 UploadPartCopy Efficiency</h2>
+                <p class="muted">Server-side S3 part copies avoid client upload bandwidth on untouched 5+ MiB chunks</p>
+              </div>
+              <button class="btn btn-primary" id="btn-materialize-page">Materialize All Now</button>
+            </div>
+            <div class="mat-bar-wrap">
+              <div class="mat-bar-labels">
+                <span><i class="dot emerald"></i>Server-Side UploadPartCopy: <strong class="mono" id="mat-copy-lbl">0 B</strong></span>
+                <span><i class="dot violet"></i>Dirty UploadPart: <strong class="mono" id="mat-up-lbl">0 B</strong></span>
+              </div>
+              <div class="stacked-bar">
+                <div class="stacked-seg emerald" id="mat-copy-seg" style="width: 50%"></div>
+                <div class="stacked-seg violet" id="mat-up-seg" style="width: 50%"></div>
+              </div>
+            </div>
+            <div class="metric-row-4" id="wal-metrics-grid"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Federated Storage Backends</h2>
+                <p class="muted">Signed TiKV control-plane registry verified via Ed25519</p>
+              </div>
+            </div>
+            <div id="backends-cards" class="backend-cards"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: TIKV & COHERENCE -->
+        <section id="view-coherence" class="view">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header"><h2>TiKV + PD Transaction Engine</h2><span class="badge badge-emerald">Pure Zig HTTP/2</span></div>
+              <div class="kv-grid" id="tikv-kv-grid"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header"><h2>Encrypted Cluster Wire</h2><span class="badge badge-cyan">ChaCha20-Poly1305</span></div>
+              <div class="kv-grid" id="wire-kv-grid"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header"><h2>GPFS Token Authority</h2><span class="badge badge-violet">MS / MX / DR / DW</span></div>
+              <div class="kv-grid" id="token-kv-grid"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header"><h2>Distributed fcntl &amp; flock Locks</h2><span class="badge badge-amber">Cross-Node</span></div>
+              <div class="kv-grid" id="lock-kv-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: RBAC & CONFIGURATION -->
+        <section id="view-security" class="view">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Ed25519 RBAC Policy</h2>
+                  <p class="muted">Cryptographically verified cluster principals &amp; scopes</p>
+                </div>
+                <span class="badge badge-emerald mono" id="rbac-epoch-badge">Epoch 0</span>
+              </div>
+              <table class="data-table">
+                <thead><tr><th>ID</th><th>Principal</th><th>Permissions</th><th>Scope</th><th>Status</th></tr></thead>
+                <tbody id="rbac-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Web UI Isolation &amp; R5 Budget</h2>
+                  <p class="muted">Sheddable streaming buffer cap &amp; fail-closed posture</p>
+                </div>
+                <span class="badge badge-cyan">Isolated Lane</span>
+              </div>
+              <div class="kv-grid" id="webui-sec-grid"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>GFS_* Knob Registry</h2>
+                <p class="muted">Single source of truth (`src/core/knobs.zig`) — out-of-range refuses loud</p>
+              </div>
+              <div class="search-box">
+                <input type="text" id="knob-filter" placeholder="Search knobs…" />
+              </div>
+            </div>
+            <table class="data-table">
+              <thead><tr><th>Knob</th><th>Default</th><th>Class</th><th>Description</th></tr></thead>
+              <tbody id="knobs-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-Over Deep POSIX Inspector & Inline Editor Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="inspector-drawer" class="drawer hidden" aria-label="File Inspector">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="ins-name">file.txt</h2>
+          <span class="badge" id="ins-sync-badge">synced</span>
+        </div>
+        <div class="mono muted small" id="ins-path">/</div>
+      </div>
+      <div class="drawer-head-actions">
+        <button class="btn btn-subtle small hidden" id="btn-ins-materialize">Materialize</button>
+        <a class="btn btn-subtle small" id="btn-ins-download" href="#" download>Download</a>
+        <button class="icon-btn" id="btn-ins-close" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+
+    <div class="drawer-tabs">
+      <button class="tab active" data-tab="preview">Preview &amp; Editor</button>
+      <button class="tab" data-tab="perms">Permissions &amp; Flags</button>
+      <button class="tab" data-tab="meta">Binding &amp; Xattrs</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="tab-panel active" id="tab-preview">
+        <div id="preview-media" class="preview-media hidden"></div>
+        <div id="editor-wrap" class="editor-wrap">
+          <div class="editor-bar">
+            <span class="mono small muted" id="editor-meta">UTF-8 · 0 B</span>
+            <button class="btn btn-primary small" id="btn-editor-save">Save (⌘S)</button>
+          </div>
+          <textarea id="inline-editor" class="code-editor mono" spellcheck="false"></textarea>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-perms">
+        <div class="form-section">
+          <div class="form-section-head">
+            <h3>POSIX Mode Bits</h3>
+            <span class="mono badge badge-cyan" id="chmod-preview">0644 (rw-r--r--)</span>
+          </div>
+          <table class="chmod-matrix">
+            <thead><tr><th>Scope</th><th>Read (4)</th><th>Write (2)</th><th>Exec (1)</th></tr></thead>
+            <tbody>
+              <tr><td>Owner</td><td><input type="checkbox" data-bit="256"></td><td><input type="checkbox" data-bit="128"></td><td><input type="checkbox" data-bit="64"></td></tr>
+              <tr><td>Group</td><td><input type="checkbox" data-bit="32"></td><td><input type="checkbox" data-bit="16"></td><td><input type="checkbox" data-bit="8"></td></tr>
+              <tr><td>Other</td><td><input type="checkbox" data-bit="4"></td><td><input type="checkbox" data-bit="2"></td><td><input type="checkbox" data-bit="1"></td></tr>
+            </tbody>
+          </table>
+          <div class="special-bits">
+            <label><input type="checkbox" data-bit="2048"> SUID (4000)</label>
+            <label><input type="checkbox" data-bit="1024"> SGID (2000)</label>
+            <label><input type="checkbox" data-bit="512"> Sticky (1000)</label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <h3>Ownership &amp; Inode Flags (chattr)</h3>
+          <div class="inline-fields">
+            <label>UID <input type="number" id="attr-uid" class="input mono" /></label>
+            <label>GID <input type="number" id="attr-gid" class="input mono" /></label>
+            <label>Project ID <input type="number" id="attr-projid" class="input mono" /></label>
+          </div>
+          <div class="special-bits">
+            <label><input type="checkbox" id="flag-immutable"> IMMUTABLE (+i)</label>
+            <label><input type="checkbox" id="flag-append"> APPEND (+a)</label>
+            <label><input type="checkbox" id="flag-projinherit"> PROJINHERIT (+P)</label>
+          </div>
+          <button class="btn btn-primary" id="btn-apply-attrs">Apply POSIX Attributes</button>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-meta">
+        <div class="form-section">
+          <h3>Native Backend Binding</h3>
+          <div class="kv-grid compact" id="ins-binding-grid"></div>
+        </div>
+        <div class="form-section">
+          <h3>Extended Attributes (xattrs)</h3>
+          <div id="ins-xattrs-list" class="xattr-list"></div>
+          <div class="inline-fields">
+            <input type="text" id="xattr-name" class="input mono" placeholder="user.key" />
+            <input type="text" id="xattr-val" class="input mono" placeholder="value" />
+            <button class="btn btn-subtle" id="btn-xattr-add">Set</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Command Palette Modal (Cmd/Ctrl+K) -->
+  <div id="cmdk-modal" class="modal-backdrop hidden">
+    <div class="cmdk-dialog">
+      <div class="cmdk-input-wrap">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="text" id="cmdk-input" placeholder="Type a command or jump to /local, /nfs, /s3…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div id="cmdk-list" class="cmdk-list"></div>
+    </div>
+  </div>
+
+  <!-- Authentication Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden">
+    <div class="auth-dialog">
+      <div class="auth-logo">
+        <div class="brand-mark lg">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 22 7.5 22 16.5 12 22 2 16.5 2 7.5 12 2"></polygon>
+            <polyline points="2 7.5 12 13 22 7.5"></polyline>
+            <line x1="12" y1="22" x2="12" y2="13"></line>
+          </svg>
+        </div>
+        <h2>Sign in to dgfs</h2>
+        <p class="muted">Enter your mount bearer token. Sessions enforce strict POSIX (uid, gid, groups) access.</p>
+      </div>
+      <form id="auth-form">
+        <label class="field-label" for="auth-token">Bearer Token</label>
+        <input type="password" id="auth-token" class="input mono" placeholder="Paste 64-char token from dgfs mount output…" required autocomplete="off" />
+        <div id="auth-error" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary full">Authenticate Session</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toasts" class="toast-stack"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

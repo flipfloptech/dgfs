@@ -75,6 +75,33 @@ pub const StatResult = struct {
     rec: keyspace.InodeRecord,
 };
 
+pub const OwnedBinding = struct {
+    backend_id: u32,
+    flags: u32,
+    backend_size: u64,
+    backend_mtime_ns: i64,
+    materialization_gen: u64,
+    physical_key: []u8,
+    desired_path: []u8,
+    etag: []u8,
+
+    pub fn deinit(self: OwnedBinding, gpa: Allocator) void {
+        gpa.free(self.physical_key);
+        gpa.free(self.desired_path);
+        gpa.free(self.etag);
+    }
+};
+
+pub const OwnedXattr = struct {
+    name: []u8,
+    value: []u8,
+
+    pub fn deinit(self: OwnedXattr, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.value);
+    }
+};
+
 pub const DirEntryOut = struct {
     ino: u64,
     cookie: u64,
@@ -1461,6 +1488,76 @@ pub const PosixFs = struct {
         rec.ctime_ns = nowNs();
         try self.saveInode(&tx, ino, rec);
         _ = try tx.commit();
+    }
+
+    /// Resolve a canonical `/a/b/c` path into its `StatResult` (returns `FileNotFound` on missing).
+    pub fn resolvePath(self: *PosixFs, io: Io, canonical_path: []const u8) errors.Error!StatResult {
+        var cur = try self.getattr(io, keyspace.ROOT_INO);
+        if (std.mem.eql(u8, canonical_path, "/")) return cur;
+        var it = std.mem.splitScalar(u8, std.mem.trim(u8, canonical_path, "/"), '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0) continue;
+            cur = try self.lookup(io, cur.ino, seg);
+        }
+        return cur;
+    }
+
+    /// Load owned `BackendBinding` metadata for inspector / File Manager UI display.
+    pub fn getBindingOwned(self: *PosixFs, io: Io, gpa: Allocator, ino: u64) errors.Error!?OwnedBinding {
+        var tx = try self.store.begin(io, .{});
+        defer tx.deinit();
+        const raw = (try self.loadBindingRaw(&tx, ino)) orelse return null;
+        defer self.gpa.free(raw);
+        const b = keyspace.BackendBinding.decode(raw) catch return error.Corrupt;
+        const pk = gpa.dupe(u8, b.physical_key) catch return error.OutOfMemory;
+        errdefer gpa.free(pk);
+        const dp = gpa.dupe(u8, b.desired_path) catch return error.OutOfMemory;
+        errdefer gpa.free(dp);
+        const et = gpa.dupe(u8, b.etag) catch return error.OutOfMemory;
+        return .{
+            .backend_id = b.backend_id,
+            .flags = b.flags,
+            .backend_size = b.backend_size,
+            .backend_mtime_ns = b.backend_mtime_ns,
+            .materialization_gen = b.materialization_gen,
+            .physical_key = pk,
+            .desired_path = dp,
+            .etag = et,
+        };
+    }
+
+    /// List all user-visible `(name, value)` extended attributes for Inspector display.
+    pub fn listXattrsOwned(self: *PosixFs, io: Io, gpa: Allocator, ino: u64) errors.Error!std.ArrayList(OwnedXattr) {
+        var out: std.ArrayList(OwnedXattr) = .empty;
+        errdefer {
+            for (out.items) |x| x.deinit(gpa);
+            out.deinit(gpa);
+        }
+        var tx = try self.store.begin(io, .{});
+        defer tx.deinit();
+        _ = try self.loadInode(&tx, ino);
+        const xpfx = keyspace.xattrPrefix(self.ns_id, ino);
+        var xend_buf: [16]u8 = undefined;
+        const xend = keyspace.prefixEnd(&xpfx, &xend_buf).?;
+        var scan = try tx.scan(self.gpa, &xpfx, xend, 256);
+        defer scan.deinit(self.gpa);
+        for (scan.items.items) |kv| {
+            const dec = try decodeXattr(kv.value);
+            if (std.mem.startsWith(u8, dec.name, "system.gfs.")) continue;
+            const n = gpa.dupe(u8, dec.name) catch return error.OutOfMemory;
+            errdefer gpa.free(n);
+            const v = gpa.dupe(u8, dec.value) catch return error.OutOfMemory;
+            out.append(gpa, .{ .name = n, .value = v }) catch {
+                gpa.free(v);
+                return error.OutOfMemory;
+            };
+        }
+        return out;
+    }
+
+    pub fn backendMetaById(self: *const PosixFs, backend_id: u32) ?*const backend_mod.OwnedBackendConfig {
+        const entry = self.findBackendById(backend_id) orelse return null;
+        return &entry.config;
     }
 };
 
