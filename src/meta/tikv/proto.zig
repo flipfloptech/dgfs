@@ -1116,7 +1116,7 @@ pub const ScanRequest = struct {
         try w.writeBytesField(2, self.start_key);
         try w.writeUint32Field(3, self.limit);
         try w.writeUint64Field(4, self.version);
-        try w.writeBytesField(10, self.end_key);
+        try w.writeBytesField(7, self.end_key);
         return w.toOwnedSlice();
     }
 
@@ -1130,7 +1130,7 @@ pub const ScanRequest = struct {
                 2 => out.start_key = try r.readBytes(),
                 3 => out.limit = @truncate(try r.readVarint()),
                 4 => out.version = try r.readVarint(),
-                10 => out.end_key = try r.readBytes(),
+                7 => out.end_key = try r.readBytes(),
                 else => try r.skipField(tag.wt, 1),
             }
         }

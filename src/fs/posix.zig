@@ -180,6 +180,9 @@ pub const PosixFs = struct {
             .name_key = checksum.keyFromSeed(hash_seed),
             .principal_id = principal_id,
             .policy = policy,
+            // Partition per-client local inode namespace (< 2^40 so local * 2^16 never overflows u64)
+            // so concurrent mounts never collide on minted inode IDs before Rung 4 slot cursors.
+            .next_local_ino = .init(((@as(u64, principal_id & 0xFF) << 32) | ((clock.realtimeCoarseS() & 0xFFFF) << 16)) + 2),
         };
         const root_p = gpa.dupe(u8, "/") catch return error.OutOfMemory;
         self.dir_paths.put(gpa, keyspace.ROOT_INO, root_p) catch {
@@ -424,7 +427,7 @@ pub const PosixFs = struct {
         // Directories at depth <= 3 spread across slots to avoid single-Region hotspots;
         // regular files and deeper dirs inherit parent's slot for TiKV 1PC colocation!
         const slot: u16 = if (is_dir and parent_depth <= 3)
-            @truncate((local * 2654435761) & (keyspace.ROUTING_WIDTH - 1))
+            @truncate((local *% 2654435761) & (keyspace.ROUTING_WIDTH - 1))
         else
             keyspace.slotOf(parent_ino);
         return keyspace.mintIno(slot, local);
@@ -462,6 +465,11 @@ pub const PosixFs = struct {
         return .{ .ino = ino, .rec = rec };
     }
 
+    fn isInodeVisible(self: *const PosixFs, rec: keyspace.InodeRecord) bool {
+        if (rec.backend_id == 0) return true;
+        return self.findBackendById(rec.backend_id) != null;
+    }
+
     pub fn lookup(self: *PosixFs, io: Io, parent_ino: u64, name: []const u8) errors.Error!StatResult {
         try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, null);
         if (name.len == 0 or name.len > keyspace.MAX_NAME_LEN) return error.NameTooLong;
@@ -483,6 +491,7 @@ pub const PosixFs = struct {
         if ((parent.mode & linux.S.IFMT) != linux.S.IFDIR) return error.NotDir;
         const dent = (try self.findDentry(&tx, parent_ino, name)) orelse return error.FileNotFound;
         const child = try self.loadInode(&tx, dent.child_ino);
+        if (!self.isInodeVisible(child)) return error.FileNotFound;
         if ((child.mode & linux.S.IFMT) == linux.S.IFDIR) {
             const ppath = try self.getDirPath(io, parent_ino);
             defer self.gpa.free(ppath);
@@ -1023,9 +1032,20 @@ pub const PosixFs = struct {
         var scan = try tx.scan(self.gpa, start_slice, dend, want);
         defer scan.deinit(self.gpa);
 
+        const parent_path = try self.getDirPath(io, dir_ino);
+        defer self.gpa.free(parent_path);
+
         for (scan.items.items) |kv| {
             if (kv.key.len != @sizeOf(keyspace.DentryKeyBuf)) continue;
             const dec = keyspace.DentryRecord.decode(kv.value) catch return error.Corrupt;
+            // Hide entries bound to backends unavailable or outside RBAC scope on this client!
+            const child_rec = self.loadInode(&tx, dec.child_ino) catch continue;
+            if (!self.isInodeVisible(child_rec)) continue;
+            if ((child_rec.mode & linux.S.IFMT) == linux.S.IFDIR) {
+                const full = try self.joinPath(parent_path, dec.name);
+                defer self.gpa.free(full);
+                try self.recordDirPath(io, dec.child_ino, full);
+            }
             const raw_hc = std.mem.readInt(u64, kv.key[16..24], .big);
             const cookie = keyspace.readdirCookie(raw_hc >> 8, @truncate(raw_hc));
             const nd = gpa.dupe(u8, dec.name) catch return error.OutOfMemory;
@@ -1457,10 +1477,27 @@ test "PosixFs: federated Local + Mounted-NFS native data-in-place, open-unlinked
     defer rd.deinit(gpa);
     try testing.expectEqual(@as(usize, 4), rd.entries.items.len); // ., .., shared.dat, link-to-shared
 
-    // 5. RBAC read-only mount (`principal_id = 50`) can READ `/nfs/shared.dat` but is REFUSED on writes!
+    // 5. RBAC read-only mount (`principal_id = 50`) can READ `/nfs/shared.dat` (when backend 2 is attached)
+    //    and is REFUSED on writes, AND does NOT see `/local` (unattached backend 1)!
     const pol_ro = try cp.loadVerifiedPolicy(io, 1, now);
     var fs_ro = try PosixFs.init(gpa, kv.metaStore(), 1, 0xCAFEBABE, 50, pol_ro);
     defer fs_ro.deinit();
+    const nfs_cfg_ro = try backend_mod.OwnedBackendConfig.fromView(gpa, .{
+        .backend_id = 2,
+        .kind = .mounted,
+        .name = "nfs-mount",
+        .mount_prefix = "/nfs",
+        .target = nfs_root,
+    });
+    const mb_nfs_ro = try backend_mod.mounted.MountedBackend.open(gpa, nfs_root);
+    try fs_ro.attachBackend(nfs_cfg_ro, mb_nfs_ro.backend());
+
+    // Client without local disk does NOT see `/local` in lookup or readdir!
+    try testing.expectError(error.FileNotFound, fs_ro.lookup(io, keyspace.ROOT_INO, "local"));
+    var ro_root = try fs_ro.readdir(io, gpa, keyspace.ROOT_INO, 0, 16);
+    defer ro_root.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), ro_root.entries.items.len); // ., .., nfs (NOT local!)
+
     const ro_st = try fs_ro.lookup(io, d_nfs.ino, "shared.dat");
     try testing.expectEqual(f2.ino, ro_st.ino);
     try testing.expectError(error.PermissionDenied, fs_ro.create(io, ctx, d_nfs.ino, "forbidden.txt", 0o644, 0));

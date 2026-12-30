@@ -520,7 +520,7 @@ const QueueWorker = struct {
             return;
         };
 
-        // 1. ADD_QUEUE + ADD_BUFPOOL (synchronous setup enter).
+        // 1. ADD_QUEUE then ADD_BUFPOOL (ordered synchronous setup).
         {
             const s1 = ring.getSqe() orelse {
                 self.session.setup_failed.store(true, .release);
@@ -529,6 +529,7 @@ const QueueWorker = struct {
             };
             const c1 = cmdBytes(abi.fuse_uring_cmd_req.addQueue(self.qid, false));
             uring128.prepUringCmd(s1, .{ .fixed = 0 }, abi.FUSE_IO_URING_CMD_ADD_QUEUE, &c1);
+            s1.flags |= linux.IOSQE_IO_LINK;
             s1.user_data = 0xFFFF_0001;
 
             const s2 = ring.getSqe() orelse {
@@ -820,9 +821,16 @@ pub const FuseSession = struct {
 };
 
 fn performInitHandshake(fuse_fd: linux.fd_t) errors.Error!void {
-    var buf: [4096]u8 = undefined;
+    // Kernel `/dev/fuse` requires read buffer >= FUSE_MIN_READ_BUFFER (8192 bytes).
+    var buf: [16384]u8 = undefined;
     const n = linux.read(fuse_fd, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS or n < @sizeOf(abi.fuse_in_header) + abi.fuse_init_in.CLASSICAL_LEN) {
+    const re = linux.errno(n);
+    if (re != .SUCCESS) {
+        log.err("FUSE_INIT read(/dev/fuse) failed: {t}", .{re});
+        return errors.fromErrno(re);
+    }
+    if (n < @sizeOf(abi.fuse_in_header) + abi.fuse_init_in.CLASSICAL_LEN) {
+        log.err("FUSE_INIT short read: {d} bytes", .{n});
         return error.WireMalformed;
     }
     const in_hdr = abi.decodePrefix(abi.fuse_in_header, buf[0..n]) orelse return error.WireMalformed;

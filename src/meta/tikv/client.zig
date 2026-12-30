@@ -539,6 +539,7 @@ pub const TiKvStore = struct {
                 }
 
                 for (resp.pairs.items) |p| {
+                    if (end_key.len > 0 and std.mem.order(u8, p.key, end_key) != .lt) continue;
                     if (tx.findStaged(p.key)) |op| {
                         switch (op) {
                             .put => |v| try appendPair(&merged, gpa, p.key, v),

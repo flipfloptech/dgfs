@@ -9,7 +9,6 @@ set -euo pipefail
 NET="dgfs-lab0"
 SUBNET="10.60.0.1/24"
 VM_IMAGE="${DGFS_LAB_VM_IMAGE:-sqz-y-guest}"
-CT_IMAGE="${DGFS_LAB_CT_IMAGE:-images:debian/13}"
 TIKV_VER="${DGFS_TIKV_VERSION:-v8.5.1}"
 
 log() { printf '\033[1;36m[dgfs-lab]\033[0m %s\n' "$*"; }
@@ -35,35 +34,36 @@ wait_exec() {
     return 1
 }
 
-launch_instance() {
-    local name="$1" kind="$2" img="$3" ip="$4" cpus="$5" mem="$6"
+launch_vm() {
+    local name="$1" img="$2" ip="$3" cpus="$4" mem="$5"
     if incus info "$name" >/dev/null 2>&1; then
-        log "Instance $name already exists — ensuring running"
+        log "VM $name already exists — ensuring running"
         incus start "$name" >/dev/null 2>&1 || true
     else
-        log "Launching $name ($kind, $ip)..."
-        if [[ "$kind" == "vm" ]]; then
-            incus init "$img" "$name" --vm -c "limits.cpu=$cpus" -c "limits.memory=$mem" -c security.secureboot=false
-        else
-            incus init "$img" "$name" -c "limits.cpu=$cpus" -c "limits.memory=$mem"
-        fi
+        log "Launching VM $name ($ip, ${cpus} vCPU, ${mem})..."
+        incus init "$img" "$name" --vm -c "limits.cpu=$cpus" -c "limits.memory=$mem" -c security.secureboot=false
         incus config device override "$name" eth0 network="$NET" ipv4.address="$ip" 2>/dev/null || \
             incus config device add "$name" eth0 nic network="$NET" name=eth0 ipv4.address="$ip"
         incus start "$name"
     fi
-    wait_exec "$name"
 }
 
-launch_instance dgfs-tikv   ct "$CT_IMAGE" 10.60.0.10 2 2GiB
-launch_instance dgfs-rustfs ct "$CT_IMAGE" 10.60.0.11 2 1GiB
-launch_instance dgfs-nfs    vm "$VM_IMAGE" 10.60.0.12 2 1GiB
-launch_instance dgfs-client vm "$VM_IMAGE" 10.60.0.13 4 4GiB
+# Boot all 5 VMs in parallel (instant btrfs CoW clones from cached sqz-y-guest!).
+#   - dgfs-client  (10.60.0.13): HAS Local FS (/var/lib/dgfs-local) + mounted NFS + RustFS S3
+#   - dgfs-client2 (10.60.0.14): NO Local FS — sees ONLY shared NFS + RustFS S3!
+launch_vm dgfs-tikv    "$VM_IMAGE" 10.60.0.10 2 4GiB
+launch_vm dgfs-rustfs  "$VM_IMAGE" 10.60.0.11 2 1GiB
+launch_vm dgfs-nfs     "$VM_IMAGE" 10.60.0.12 2 1GiB
+launch_vm dgfs-client  "$VM_IMAGE" 10.60.0.13 4 4GiB
+launch_vm dgfs-client2 "$VM_IMAGE" 10.60.0.14 2 2GiB
+
+for inst in dgfs-tikv dgfs-rustfs dgfs-nfs dgfs-client dgfs-client2; do
+    wait_exec "$inst"
+done
 
 # 2. Provision TiKV + PD on dgfs-tikv (10.60.0.10).
 log "Provisioning PD + TiKV ($TIKV_VER) on dgfs-tikv..."
 incus exec dgfs-tikv -- bash -euo pipefail -c "
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq curl tar ca-certificates >/dev/null
 mkdir -p /opt/tikv/bin /var/lib/pd /var/lib/tikv
 if [[ ! -x /opt/tikv/bin/pd-server ]]; then
     curl -fsSL https://tiup-mirrors.pingcap.com/pd-${TIKV_VER}-linux-amd64.tar.gz | tar -xz -C /opt/tikv/bin
@@ -81,12 +81,18 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
+cat >/etc/tikv.toml <<'EOF'
+[storage.block-cache]
+capacity = "512MB"
+[rocksdb]
+max-open-files = 4096
+EOF
 cat >/etc/systemd/system/dgfs-tikv.service <<'EOF'
 [Unit]
 Description=TiKV Server (dgfs-lab)
 After=dgfs-pd.service
 [Service]
-ExecStart=/opt/tikv/bin/tikv-server --addr=0.0.0.0:20160 --advertise-addr=10.60.0.10:20160 --data-dir=/var/lib/tikv --pd-endpoints=10.60.0.10:2379
+ExecStart=/opt/tikv/bin/tikv-server --addr=0.0.0.0:20160 --advertise-addr=10.60.0.10:20160 --data-dir=/var/lib/tikv --pd-endpoints=10.60.0.10:2379 --config=/etc/tikv.toml
 Restart=on-failure
 LimitNOFILE=65535
 [Install]
@@ -101,12 +107,10 @@ systemctl enable --now dgfs-tikv.service
 # 3. Provision RustFS (S3-compatible object storage) on dgfs-rustfs (10.60.0.11).
 log "Provisioning RustFS on dgfs-rustfs..."
 incus exec dgfs-rustfs -- bash -euo pipefail -c '
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq curl unzip tar ca-certificates >/dev/null
 mkdir -p /opt/rustfs /var/lib/rustfs/data
 if [[ ! -x /opt/rustfs/rustfs ]]; then
     URL=$(curl -fsSL https://api.github.com/repos/rustfs/rustfs/releases/latest \
-        | grep -Eo "https://[^\"]+rustfs-linux-x86_64-(musl|gnu)[^\"]+\.(zip|tar\.gz)" | head -n1)
+        | grep -Eo "https://[^\"]+rustfs-linux-x86_64-(musl|gnu)[^\"]+\.(zip|tar\.gz)" | head -n1 || true)
     if [[ -z "$URL" ]]; then
         URL="https://dl.rustfs.com/artifacts/rustfs/release/rustfs-linux-x86_64-musl-latest.zip"
     fi
@@ -115,7 +119,7 @@ if [[ ! -x /opt/rustfs/rustfs ]]; then
         curl -fsSL "$URL" | tar -xz -C /opt/rustfs
     else
         curl -fsSL "$URL" -o /tmp/rustfs.zip
-        unzip -o /tmp/rustfs.zip -d /opt/rustfs >/dev/null
+        python3 -c "import zipfile; zipfile.ZipFile(\"/tmp/rustfs.zip\").extractall(\"/opt/rustfs\")"
         rm -f /tmp/rustfs.zip
     fi
     chmod +x /opt/rustfs/rustfs
@@ -167,11 +171,27 @@ printf "rustfsadmin:rustfsadmin\n" >/etc/dgfs/rustfs.cred
 chmod 0600 /etc/dgfs/rustfs.cred
 '
 
+# 6. Configure dgfs-client2 (10.60.0.14): NO local disk! ONLY shared NFS + RustFS creds!
+log "Configuring dgfs-client2 (shared NFS + RustFS ONLY — no local disk)..."
+incus exec dgfs-client2 -- bash -euo pipefail -c '
+if command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm --needed nfs-utils curl python >/dev/null
+else
+    apt-get update -qq && apt-get install -y -qq nfs-common curl python3 >/dev/null
+fi
+rm -rf /var/lib/dgfs-local
+mkdir -p /mnt/nfs-backend /mnt/dgfs /etc/dgfs
+mountpoint -q /mnt/nfs-backend || mount -t nfs4 10.60.0.12:/export/dgfs /mnt/nfs-backend
+printf "rustfsadmin:rustfsadmin\n" >/etc/dgfs/rustfs.cred
+chmod 0600 /etc/dgfs/rustfs.cred
+'
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 if [[ -x "$REPO_ROOT/zig-out/bin/dgfs" ]]; then
-    log "Pushing dgfs binary to dgfs-client:/usr/local/bin/dgfs..."
+    log "Pushing dgfs binary to dgfs-client and dgfs-client2..."
     incus file push "$REPO_ROOT/zig-out/bin/dgfs" dgfs-client/usr/local/bin/dgfs --mode 0755
+    incus file push "$REPO_ROOT/zig-out/bin/dgfs" dgfs-client2/usr/local/bin/dgfs --mode 0755
 fi
 
 log "Incus lab is UP! Run scripts/incus-lab/verify.sh to run the live federated test."

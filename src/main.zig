@@ -257,16 +257,24 @@ fn cmdRbac(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
         const pk_hex = getFlag(rest, "--pubkey") orelse return error.InvalidArgument;
         const pk = try hexDecode32(pk_hex);
 
-        var pfx_buf: [1][]const u8 = undefined;
-        const prefixes: []const []const u8 = if (getFlag(rest, "--prefix")) |p| blk: {
-            pfx_buf[0] = p;
-            break :blk &pfx_buf;
-        } else &.{};
-        var be_buf: [1]u32 = undefined;
-        const backends: []const u32 = if (getFlag(rest, "--backend")) |bs| blk: {
-            be_buf[0] = try std.fmt.parseInt(u32, bs, 10);
-            break :blk &be_buf;
-        } else &.{};
+        var pfx_list: std.ArrayList([]const u8) = .empty;
+        defer pfx_list.deinit(gpa);
+        if (getFlag(rest, "--prefix")) |ps| {
+            var it = std.mem.splitScalar(u8, ps, ',');
+            while (it.next()) |item| {
+                const t = std.mem.trim(u8, item, " \t");
+                if (t.len > 0) try pfx_list.append(gpa, t);
+            }
+        }
+        var be_list: std.ArrayList(u32) = .empty;
+        defer be_list.deinit(gpa);
+        if (getFlag(rest, "--backend")) |bs| {
+            var it = std.mem.splitScalar(u8, bs, ',');
+            while (it.next()) |item| {
+                const t = std.mem.trim(u8, item, " \t");
+                if (t.len > 0) try be_list.append(gpa, try std.fmt.parseInt(u32, t, 10));
+            }
+        }
 
         for (cur.principals) |op| {
             if (op.id != pid) try next_list.append(gpa, op.view());
@@ -276,8 +284,8 @@ fn cmdRbac(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
             .name = pname,
             .pubkey = pk,
             .perms = perms,
-            .allowed_backends = backends,
-            .allowed_prefixes = prefixes,
+            .allowed_backends = be_list.items,
+            .allowed_prefixes = pfx_list.items,
         });
         const ep = try cp.publishPolicy(io, signer_kp, signer_id, next_list.items, nowNs());
         try stdout.print("Granted principal id={d} ({s}) role={s} (policy epoch {d})\n", .{ pid, pname, role_s, ep });
@@ -403,8 +411,28 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     defer fs.deinit();
 
     for (bes.items) |cfg| {
+        // Respect principal's RBAC backend scope: skip backends outside this client's grant!
+        if (fs.policy.findPrincipal(principal_id)) |pr| {
+            if (!pr.allowsBackend(cfg.backend_id)) {
+                try stderr.print("Info: skipping backend id={d} ({s}) — outside principal {d} RBAC scope\n", .{ cfg.backend_id, cfg.name, principal_id });
+                cfg.deinit(gpa);
+                continue;
+            }
+        }
         const driver: gfs.backend.Backend = switch (cfg.kind) {
-            .mounted => (try gfs.backend.mounted.MountedBackend.open(gpa, cfg.target)).backend(),
+            .mounted => blk: {
+                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch |err| {
+                    try stderr.print("Info: skipping mounted backend id={d} ({s}) at '{s}' ({s} — not locally mounted on this node)\n", .{
+                        cfg.backend_id,
+                        cfg.name,
+                        cfg.target,
+                        @errorName(err),
+                    });
+                    cfg.deinit(gpa);
+                    continue;
+                };
+                break :blk mb.backend();
+            },
             .s3 => blk: {
                 const creds = if (cfg.cred_ref.len > 0)
                     try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)

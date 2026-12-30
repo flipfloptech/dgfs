@@ -23,4 +23,12 @@
 ## Verification
 
 - `zig build gate -Drelease-gate=true --summary all`: **9/9 steps succeeded; 408/408 tests passed** (`403/403` `dgfs-unit`, `5/5` `dgfs-rails`, `0` skipped, `0` failed; `MaxRSS: 85M`).
-- `zig build`: compiles `zig-out/bin/dgfs` cleanly (`ReleaseSafe` + thin LTO); `dgfs keygen` writes `0600` Ed25519 keypair.
+- `zig build -Dtarget=x86_64-linux-musl`: produces statically linked zero-dependency `zig-out/bin/dgfs` (`ReleaseSafe` + thin LTO).
+- **Live 5-VM Real-World Incus Cluster (`./scripts/incus-lab/up.sh && ./scripts/incus-lab/verify.sh`):**
+  - Real `pd-server` + `tikv-server` v8.5.1 (`dgfs-tikv`, `10.60.0.10`), real **RustFS 1.1.0** (`dgfs-rustfs`, `10.60.0.11`), real Linux kernel NFSv4 server (`dgfs-nfs`, `10.60.0.12`), Client 1 (`dgfs-client`, `10.60.0.13`, Local FS + mounted NFS + RustFS), and Client 2 (`dgfs-client2`, `10.60.0.14`, **no local disk**, RBAC scoped to `--backend 2,3 --prefix /nfs,/s3`).
+  - Proven live over Linux `7.4.0-rc5` FUSE-over-io_uring buffer pools (`32 queues x depth 8` on both clients):
+    - Non-admin `client1` (`client-rw`) refused from `dgfs backend add`.
+    - Admin registered signed Local FS (`/local`), mounted NFS (`/nfs`), and RustFS S3 (`/s3`) backends; verified on both mounts.
+    - Client 1 read/wrote across `/local`, `/nfs`, and `/s3` (native files verified on `/var/lib/dgfs-local`, `/mnt/nfs-backend`, and `dgfs-nfs:/export/dgfs`).
+    - Client 2 mounted cleanly with `backends=2`, did **not** see `/mnt/dgfs/local` in `ls` or `stat`, read Client 1's files from `/nfs` and `/s3`, and wrote new files to `/nfs` and `/s3` that Client 1 immediately read back.
+  - Real-world bugs caught & fixed during live cluster bring-up: `kvrpcpb.ScanRequest.end_key` wire tag (`7` vs `10`), `FUSE_INIT` `/dev/fuse` read buffer floor (`>= FUSE_MIN_READ_BUFFER`), `IOSQE_IO_LINK` ordering on `ADD_QUEUE` → `ADD_BUFPOOL`, and per-client inode minting partition.
