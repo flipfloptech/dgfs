@@ -72,7 +72,10 @@ pub const registry = [_]Knob{
 
     // ---- Embedded Web Management UI & File Manager (read by main.zig, webui/server.zig) ----
     .{ .key = "GFS_WEBUI", .kind = .bool, .default = "0", .class = .switch_, .doc = "Enable opt-in embedded Web Management Console & POSIX File Manager (zero-cost when 0)." },
-    .{ .key = "GFS_WEBUI_BIND", .kind = .str, .default = "127.0.0.1:9443", .class = .config, .doc = "Listen ip:port for the embedded Web UI (non-loopback refuses plain HTTP without explicit opt-in)." },
+    .{ .key = "GFS_WEBUI_BIND", .kind = .str, .default = "127.0.0.1:9443", .class = .config, .doc = "Listen ip:port for the embedded Web UI (non-loopback requires TLS unless explicitly opted in)." },
+    .{ .key = "GFS_WEBUI_TLS", .kind = .{ .enumeration = .{ .allowed = &.{ "off", "auto", "pem" } } }, .default = "off", .class = .enum_select, .doc = "Pure-Zig TLS 1.3 mode for embedded Web UI (`off`, `auto` self-signed ECDSA P-256, or `pem`)." },
+    .{ .key = "GFS_WEBUI_TLS_CERT", .kind = .str, .default = "-", .class = .config, .doc = "PEM X.509 certificate chain path for Web UI TLS 1.3." },
+    .{ .key = "GFS_WEBUI_TLS_KEY", .kind = .str, .default = "-", .class = .config, .doc = "0600 PEM private key path (ECDSA P-256 or Ed25519) for Web UI TLS 1.3." },
     .{ .key = "GFS_WEBUI_RO", .kind = .bool, .default = "0", .class = .switch_, .doc = "Read-only Web UI posture: allows observability, browsing, and downloads; refuses mutations with 403." },
     .{ .key = "GFS_WEBUI_INSECURE_NONLOOPBACK", .kind = .bool, .default = "0", .class = .switch_, .doc = "Explicit dev/lab opt-in permitting plain HTTP Web UI on non-loopback interfaces behind a TLS proxy/VPN." },
 

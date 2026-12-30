@@ -17,6 +17,38 @@ const Allocator = std.mem.Allocator;
 
 const errors = @import("../core/errors.zig");
 const fuzzkit = @import("../core/fuzzkit.zig");
+const tls_mod = @import("tls.zig");
+
+pub const Transport = union(enum) {
+    plain: *const Io.net.Stream,
+    tls: *tls_mod.Tls13Conn,
+
+    pub fn isTls(self: *const Transport) bool {
+        return self.* == .tls;
+    }
+
+    pub fn read(self: *Transport, io: Io, dst: []u8) errors.Error!usize {
+        switch (self.*) {
+            .plain => |s| {
+                var iov = [_][]u8{dst};
+                return s.read(io, &iov) catch return error.ConnectionLost;
+            },
+            .tls => |t| return t.read(dst),
+        }
+    }
+
+    pub fn writeAll(self: *Transport, io: Io, data: []const u8) errors.Error!void {
+        switch (self.*) {
+            .plain => |s| {
+                var wbuf: [4096]u8 = undefined;
+                var sw = s.writer(io, &wbuf);
+                sw.interface.writeAll(data) catch return error.ConnectionLost;
+                sw.interface.flush() catch return error.ConnectionLost;
+            },
+            .tls => |t| return t.writeAll(data),
+        }
+    }
+};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_JSON_BODY: usize = 256 * 1024;
@@ -296,38 +328,40 @@ pub fn writeJsonString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
 }
 
 /// Write standard HTTP response headers with Charter §10.2 security posture.
-pub fn writeSecurityHeaders(w: *Io.Writer, is_api: bool) Io.Writer.Error!void {
+pub fn writeSecurityHeaders(w: *Io.Writer, is_api: bool, is_tls: bool) Io.Writer.Error!void {
     try w.writeAll(
         "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'\r\n" ++
             "X-Content-Type-Options: nosniff\r\n" ++
             "X-Frame-Options: DENY\r\n" ++
             "Referrer-Policy: no-referrer\r\n",
     );
+    if (is_tls) {
+        try w.writeAll("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
+    }
     if (is_api) {
         try w.writeAll("Cache-Control: no-store\r\n");
     }
 }
 
-pub fn sendJson(stream: *const Io.net.Stream, io: Io, status_line: []const u8, extra_headers: []const u8, body: []const u8) void {
-    var wbuf: [4096]u8 = undefined;
-    var sw = stream.writer(io, &wbuf);
-    const w = &sw.interface;
+pub fn sendJson(tx: *Transport, io: Io, status_line: []const u8, extra_headers: []const u8, body: []const u8) void {
+    var hdr_buf: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&hdr_buf);
     w.print("HTTP/1.1 {s}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ status_line, body.len }) catch return;
-    writeSecurityHeaders(w, true) catch return;
+    writeSecurityHeaders(&w, true, tx.isTls()) catch return;
     if (extra_headers.len > 0) w.writeAll(extra_headers) catch return;
     w.writeAll("\r\n") catch return;
-    if (body.len > 0) w.writeAll(body) catch return;
-    w.flush() catch {};
+    tx.writeAll(io, w.buffered()) catch return;
+    if (body.len > 0) tx.writeAll(io, body) catch return;
 }
 
-pub fn sendJsonError(stream: *const Io.net.Stream, io: Io, gpa: Allocator, status_line: []const u8, msg: []const u8) void {
+pub fn sendJsonError(tx: *Transport, io: Io, gpa: Allocator, status_line: []const u8, msg: []const u8) void {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const w = &out.writer;
     w.writeAll("{\"error\":") catch return;
     writeJsonString(w, msg) catch return;
     w.writeByte('}') catch return;
-    sendJson(stream, io, status_line, "", out.written());
+    sendJson(tx, io, status_line, "", out.written());
 }
 
 pub fn statusForError(err: errors.Error) []const u8 {

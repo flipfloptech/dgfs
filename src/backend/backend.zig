@@ -18,30 +18,27 @@ const fuzzkit = @import("../core/fuzzkit.zig");
 
 pub const BackendKind = enum(u8) {
     /// Any locally mounted Linux filesystem path (ext4/XFS/ZFS/NVMe,
-    /// kernel-mounted NFSv3/v4.x, kernel-mounted SMB/CIFS, virtiofs).
+    /// kernel-mounted NFSv3/v4.x, kernel-mounted SMB/CIFS, tmpfs, virtiofs).
     mounted = 1,
     /// S3-compatible object storage (RustFS, MinIO, Garage, AWS S3).
     s3 = 2,
-    /// Direct userspace ONC-RPC/XDR NFSv3/v4.2 driver.
-    nfs = 3,
-    /// Direct userspace SMB 3.1.1 driver.
-    smb = 4,
 
     pub fn fromByte(b: u8) ?BackendKind {
         return switch (b) {
             1 => .mounted,
             2 => .s3,
-            3 => .nfs,
-            4 => .smb,
             else => null,
         };
     }
 
     pub fn parseName(s: []const u8) ?BackendKind {
-        if (std.ascii.eqlIgnoreCase(s, "mounted") or std.ascii.eqlIgnoreCase(s, "local") or std.ascii.eqlIgnoreCase(s, "nfs-mount")) return .mounted;
+        if (std.ascii.eqlIgnoreCase(s, "mounted") or
+            std.ascii.eqlIgnoreCase(s, "local") or
+            std.ascii.eqlIgnoreCase(s, "nfs") or
+            std.ascii.eqlIgnoreCase(s, "nfs-mount") or
+            std.ascii.eqlIgnoreCase(s, "smb") or
+            std.ascii.eqlIgnoreCase(s, "cifs")) return .mounted;
         if (std.ascii.eqlIgnoreCase(s, "s3") or std.ascii.eqlIgnoreCase(s, "object") or std.ascii.eqlIgnoreCase(s, "rustfs")) return .s3;
-        if (std.ascii.eqlIgnoreCase(s, "nfs")) return .nfs;
-        if (std.ascii.eqlIgnoreCase(s, "smb")) return .smb;
         return null;
     }
 };

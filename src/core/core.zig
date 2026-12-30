@@ -6,6 +6,7 @@ pub const clock = @import("clock.zig");
 pub const counters = @import("counters.zig");
 pub const derive = @import("derive.zig");
 pub const errors = @import("errors.zig");
+pub const harden = @import("harden.zig");
 pub const knobs = @import("knobs.zig");
 pub const log = @import("log.zig");
 pub const rbac = @import("rbac.zig");
@@ -20,6 +21,7 @@ test {
     _ = counters;
     _ = derive;
     _ = errors;
+    _ = harden;
     _ = knobs;
     _ = log;
     _ = rbac;

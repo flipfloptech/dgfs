@@ -369,8 +369,18 @@ fn dispatchOpInner(
         .open => blk: {
             const oi = abi.decodePrefix(abi.fuse_open_in, op_in) orelse break :blk error.InvalidArgument;
             const acc = oi.flags & 3;
-            const is_write = (acc == 1 or acc == 2);
+            const o_trunc_bit: u32 = @bitCast(linux.O{ .TRUNC = true });
+            const is_trunc = (oi.flags & o_trunc_bit) != 0;
+            const is_write = (acc == 1 or acc == 2 or is_trunc);
             try fs.open(io, in_hdr.nodeid, is_write);
+            if (is_trunc) {
+                // FUSE_ATOMIC_O_TRUNC: truncate to 0 atomically inside FUSE_OPEN!
+                if (extra.coherence) |c| {
+                    try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
+                    try c.acquireToken(io, in_hdr.nodeid, .dw, .whole_file);
+                }
+                _ = try fs.setattr(io, in_hdr.nodeid, .{ .valid = posix_fs.FATTR_SIZE, .size = 0 });
+            }
             const open_out: abi.fuse_open_out = .{ .fh = in_hdr.nodeid, .open_flags = 0, .backing_id = 0 };
             break :blk writeReplyStruct(reply_payload, open_out);
         },
@@ -520,6 +530,45 @@ fn dispatchOpInner(
             const fa = abi.decodePrefix(abi.fuse_fallocate_in, op_in) orelse break :blk error.InvalidArgument;
             try fs.fallocate(io, in_hdr.nodeid, fa.mode, fa.offset, fa.length);
             break :blk 0;
+        },
+        .lseek => blk: {
+            const ls = abi.decodePrefix(abi.fuse_lseek_in, op_in) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .ms, .whole_file);
+            const st = try fs.getattr(io, in_hdr.nodeid);
+            const SEEK_DATA: u32 = 3;
+            const SEEK_HOLE: u32 = 4;
+            if (ls.whence != SEEK_DATA and ls.whence != SEEK_HOLE) break :blk error.InvalidArgument;
+            if (ls.offset >= st.rec.size) break :blk error.NoSuchDeviceOrAddress;
+            const out_off: u64 = if (ls.whence == SEEK_DATA) ls.offset else st.rec.size;
+            const out: abi.fuse_lseek_out = .{ .offset = out_off };
+            break :blk writeReplyStruct(reply_payload, out);
+        },
+        .copy_file_range => blk: {
+            const cfr = abi.decodePrefix(abi.fuse_copy_file_range_in, op_in) orelse break :blk error.InvalidArgument;
+            if (cfr.flags != 0) break :blk error.InvalidArgument;
+            if (cfr.len == 0) {
+                const out: abi.fuse_write_out = .{ .size = 0, .padding = 0 };
+                break :blk writeReplyStruct(reply_payload, out);
+            }
+            if (extra.coherence) |c| {
+                try c.acquireToken(io, in_hdr.nodeid, .dr, .{ .start = cfr.off_in, .end = cfr.off_in +| cfr.len });
+                try c.acquireToken(io, cfr.nodeid_out, .dw, .{ .start = cfr.off_out, .end = cfr.off_out +| cfr.len });
+            }
+            const chunk_cap: usize = @intCast(@min(cfr.len, 256 * 1024));
+            const buf = gpa.alloc(u8, chunk_cap) catch break :blk error.OutOfMemory;
+            defer gpa.free(buf);
+
+            var copied: u64 = 0;
+            while (copied < cfr.len) {
+                const want: usize = @intCast(@min(@as(u64, buf.len), cfr.len - copied));
+                const got = try fs.read(io, in_hdr.nodeid, cfr.off_in + copied, buf[0..want]);
+                if (got == 0) break;
+                const put = try fs.write(io, cfr.nodeid_out, cfr.off_out + copied, buf[0..got], true);
+                copied += put;
+                if (put < got) break;
+            }
+            const out: abi.fuse_write_out = .{ .size = @intCast(@min(copied, std.math.maxInt(u32))), .padding = 0 };
+            break :blk writeReplyStruct(reply_payload, out);
         },
         .setxattr => blk: {
             const sx = abi.decodePrefix(abi.fuse_setxattr_in, op_in) orelse break :blk error.InvalidArgument;
@@ -1351,6 +1400,81 @@ test "FUSE dispatchOp exercises MKDIR, CREATE, WRITE, READ, READDIR, SETXATTR, G
     }, &.{}, &.{}, &reply);
     try testing.expectEqual(@as(i32, 0), sf_res.header.@"error");
     try testing.expectEqual(@as(u32, @sizeOf(abi.fuse_statfs_out)), sf_res.payload_len);
+
+    // 4b. FUSE_LSEEK (SEEK_DATA=3, SEEK_HOLE=4, past-EOF -> ENXIO) & FUSE_COPY_FILE_RANGE
+    const ls_hole_in = abi.encode(abi.fuse_lseek_in{ .fh = entry.nodeid, .offset = 0, .whence = 4, .padding = 0 });
+    const ls_res = dispatchOp(fs, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.lseek),
+        .unique = 40,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 1,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &ls_hole_in, &.{}, &reply);
+    try testing.expectEqual(@as(i32, 0), ls_res.header.@"error");
+    const ls_out = abi.decodeExact(abi.fuse_lseek_out, reply[0..ls_res.payload_len]).?;
+    try testing.expectEqual(@as(u64, 10), ls_out.offset);
+
+    const ls_eof_in = abi.encode(abi.fuse_lseek_in{ .fh = entry.nodeid, .offset = 99, .whence = 3, .padding = 0 });
+    const ls_eof = dispatchOp(fs, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.lseek),
+        .unique = 41,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 1,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &ls_eof_in, &.{}, &reply);
+    try testing.expectEqual(-@as(i32, @intCast(@backingInt(linux.E.NXIO))), ls_eof.header.@"error");
+
+    const dst_st = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, keyspace.ROOT_INO, "copied.txt", 0o100644, 0);
+    const cfr_in = abi.encode(abi.fuse_copy_file_range_in{
+        .fh_in = entry.nodeid,
+        .off_in = 0,
+        .nodeid_out = dst_st.ino,
+        .fh_out = dst_st.ino,
+        .off_out = 0,
+        .len = 10,
+        .flags = 0,
+    });
+    const cfr_res = dispatchOp(fs, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.copy_file_range),
+        .unique = 42,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 1,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &cfr_in, &.{}, &reply);
+    try testing.expectEqual(@as(i32, 0), cfr_res.header.@"error");
+    var cbuf: [32]u8 = undefined;
+    const cn = try fs.read(io, dst_st.ino, 0, &cbuf);
+    try testing.expectEqualStrings("dgfs-uring", cbuf[0..cn]);
+
+    // 4c. FUSE_OPEN with O_TRUNC (FUSE_ATOMIC_O_TRUNC regression test!) truncates file to 0 bytes!
+    const trunc_flags: u32 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .TRUNC = true }));
+    const open_trunc_in = abi.encode(abi.fuse_open_in{ .flags = trunc_flags, .open_flags = 0 });
+    const ot_res = dispatchOp(fs, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.open),
+        .unique = 43,
+        .nodeid = dst_st.ino,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 1,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &open_trunc_in, &.{}, &reply);
+    try testing.expectEqual(@as(i32, 0), ot_res.header.@"error");
+    const after_trunc = try fs.getattr(io, dst_st.ino);
+    try testing.expectEqual(@as(u64, 0), after_trunc.rec.size);
 
     // 5. FUSE_SETLK / FUSE_GETLK / FUSE_FLUSH through DispatchExtra
     var lm = coherence_mod.LockManager.init(gpa);

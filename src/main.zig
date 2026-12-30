@@ -76,6 +76,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, verb, "backend")) break :blk cmdBackend(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "quota")) break :blk cmdQuota(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "fsck")) break :blk cmdFsck(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "status")) break :blk cmdStatus(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "bench")) break :blk cmdBench(gpa, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, init.environ_map, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "materialize")) break :blk cmdMaterialize(gpa, io, init.environ_map, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
@@ -426,11 +428,6 @@ fn attachVerifiedBackends(
                 };
                 break :blk s3b.backend();
             },
-            else => {
-                try stderr.print("Warning: skipping unimplemented backend kind {s} (id={d})\n", .{ @tagName(cfg.kind), cfg.backend_id });
-                cfg.deinit(gpa);
-                continue;
-            },
         };
         try fs.attachBackend(cfg, driver);
     }
@@ -626,11 +623,20 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const wal_dir = getFlag(args, "--wal-dir") orelse gfs.core.knobs.parseStr(env.get("GFS_WAL_DIR"));
     const read_only = hasFlag(args, "--ro");
 
+    // Harden daemon process against core-dump / ptrace key leaks (charter §9).
+    _ = gfs.core.harden.hardenDaemonProcess();
+
     // Parse opt-in Web UI mount options (`--webui` / `-o webui,...` / `GFS_WEBUI=1`; zero-cost when off!).
     var webui_enabled = hasFlag(args, "--webui") or gfs.core.knobs.boolKnob("GFS_WEBUI", env);
     var webui_bind: []const u8 = getFlag(args, "--webui-bind") orelse (gfs.core.knobs.parseStr(env.get("GFS_WEBUI_BIND")) orelse "127.0.0.1:9443");
     var webui_ro = hasFlag(args, "--webui-ro") or gfs.core.knobs.boolKnob("GFS_WEBUI_RO", env) or read_only;
     var webui_insecure_nonloopback = hasFlag(args, "--webui-insecure-nonloopback") or gfs.core.knobs.boolKnob("GFS_WEBUI_INSECURE_NONLOOPBACK", env);
+    var webui_tls_mode: gfs.webui.server.TlsMode = if (getFlag(args, "--webui-tls") orelse gfs.core.knobs.parseStr(env.get("GFS_WEBUI_TLS"))) |tm|
+        (gfs.webui.server.TlsMode.parse(tm) orelse return error.InvalidArgument)
+    else
+        .off;
+    var webui_tls_cert: []const u8 = getFlag(args, "--webui-tls-cert") orelse (gfs.core.knobs.parseStr(env.get("GFS_WEBUI_TLS_CERT")) orelse "");
+    var webui_tls_key: []const u8 = getFlag(args, "--webui-tls-key") orelse (gfs.core.knobs.parseStr(env.get("GFS_WEBUI_TLS_KEY")) orelse "");
     var webui_token_file: ?[]const u8 = getFlag(args, "--webui-token-file");
     var webui_uid: u32 = if (getFlag(args, "--webui-uid")) |s| try std.fmt.parseInt(u32, s, 10) else 1000;
     var webui_gid: u32 = if (getFlag(args, "--webui-gid")) |s| try std.fmt.parseInt(u32, s, 10) else 1000;
@@ -646,6 +652,15 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
             } else if (std.mem.startsWith(u8, opt, "webui_bind=")) {
                 webui_enabled = true;
                 webui_bind = opt["webui_bind=".len..];
+            } else if (std.mem.startsWith(u8, opt, "webui_tls=")) {
+                webui_enabled = true;
+                webui_tls_mode = gfs.webui.server.TlsMode.parse(opt["webui_tls=".len..]) orelse return error.InvalidArgument;
+            } else if (std.mem.startsWith(u8, opt, "webui_tls_cert=")) {
+                webui_enabled = true;
+                webui_tls_cert = opt["webui_tls_cert=".len..];
+            } else if (std.mem.startsWith(u8, opt, "webui_tls_key=")) {
+                webui_enabled = true;
+                webui_tls_key = opt["webui_tls_key=".len..];
             } else if (std.mem.startsWith(u8, opt, "webui_token_file=")) {
                 webui_token_file = opt["webui_token_file=".len..];
             } else if (std.mem.startsWith(u8, opt, "webui_uid=")) {
@@ -754,6 +769,9 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
             .bind_addr = webui_bind,
             .read_only = webui_ro,
             .insecure_nonloopback = webui_insecure_nonloopback,
+            .tls_mode = webui_tls_mode,
+            .tls_cert_path = webui_tls_cert,
+            .tls_key_path = webui_tls_key,
             .mountpoint = mountpoint,
             .wal_dir = wal_dir orelse "",
             .peer_addr = if (coherence_node) |c| c.advertise_addr else "standalone",
@@ -764,10 +782,11 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
             .coherence = coherence_node,
         });
         webui_srv = srv;
+        const scheme: []const u8 = if (srv.isTls()) "https" else "http";
         if (webui_token_file == null) {
-            try stdout.print("dgfs Web UI ready at http://{s} (bootstrap token: {s})\n", .{ srv.listen_addr_str, am.primaryBootstrapToken() });
+            try stdout.print("dgfs Web UI ready at {s}://{s} (bootstrap token: {s})\n", .{ scheme, srv.listen_addr_str, am.primaryBootstrapToken() });
         } else {
-            try stdout.print("dgfs Web UI ready at http://{s} (auth: {s})\n", .{ srv.listen_addr_str, webui_token_file.? });
+            try stdout.print("dgfs Web UI ready at {s}://{s} (auth: {s})\n", .{ scheme, srv.listen_addr_str, webui_token_file.? });
         }
     }
 
@@ -951,9 +970,157 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
     if (!rep.isClean() and rep.repairs_applied == 0) return error.Corrupt;
 }
 
+fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs status --pd <ip:port> --cluster-pubkey <hex> [--ns <id>]\n");
+        return error.InvalidArgument;
+    };
+    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
+    const root_pk = try hexDecode32(pk_hex);
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+    var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    defer pol.deinit(gpa);
+    var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+    defer {
+        for (bes.items) |b| b.deinit(gpa);
+        bes.deinit(gpa);
+    }
+    const qm = gfs.fs.QuotaManager.init(gpa, tikv.metaStore(), ns_id);
+    var quotas = try qm.listQuotas(io, gpa);
+    defer quotas.deinit(gpa);
+
+    try stdout.print("dgfs Cluster Status (ns={d}, pd={s})\n", .{ ns_id, pd });
+    try stdout.print("  RBAC Policy:  epoch={d}, principals={d}\n", .{ pol.policy_epoch, pol.principals.len });
+    try stdout.print("  Backends:     {d}\n", .{bes.items.len});
+    for (bes.items) |b| {
+        const ubuf = gfs.backend.identity.formatUuid(b.backend_uuid);
+        const ushort: []const u8 = if (gfs.backend.identity.isZeroUuid(b.backend_uuid)) "unpinned" else ubuf[0..8];
+        const src_disp: []const u8 = if (b.mount_source.len > 0) b.mount_source else "-";
+        try stdout.print("    #{d:<3} {s:<12} kind={s:<8} prefix={s:<10} uuid={s:<8} source={s}\n", .{
+            b.backend_id,
+            b.name,
+            @tagName(b.kind),
+            b.mount_prefix,
+            ushort,
+            src_disp,
+        });
+    }
+    try stdout.print("  Quotas:       {d}\n", .{quotas.items.len});
+}
+
+fn cmdBench(gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("Usage: dgfs bench <target-dir> [--files <N>] [--size-mb <M>]\n");
+        return error.InvalidArgument;
+    }
+    const target_dir = args[0];
+    const n_files: usize = if (getFlag(args[1..], "--files")) |s| try std.fmt.parseInt(usize, s, 10) else 100;
+    const size_mb: usize = if (getFlag(args[1..], "--size-mb")) |s| try std.fmt.parseInt(usize, s, 10) else 16;
+
+    var dp_z: [linux.PATH_MAX]u8 = undefined;
+    if (target_dir.len == 0 or target_dir.len >= dp_z.len) return error.InvalidArgument;
+    @memcpy(dp_z[0..target_dir.len], target_dir);
+    dp_z[target_dir.len] = 0;
+
+    const dfd_rc = linux.openat(linux.AT.FDCWD, @ptrCast(&dp_z), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dfd_rc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(dfd_rc));
+    const dfd: linux.fd_t = @intCast(dfd_rc);
+    defer _ = linux.close(dfd);
+
+    try stdout.print("dgfs Benchmark Suite: dir={s} files={d} seq_size={d} MiB\n", .{ target_dir, n_files, size_mb });
+
+    // 1. Metadata create + stat + unlink latency & ops/s!
+    const lats = try gpa.alloc(u64, n_files);
+    defer gpa.free(lats);
+    const t_create0 = gfs.core.clock.monotonicNs();
+    var name_buf: [64]u8 = undefined;
+    for (0..n_files) |i| {
+        const nm = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], ".dgfs-bench-{d}.tmp", .{i}) catch unreachable;
+        name_buf[nm.len] = 0;
+        const nmz: [:0]const u8 = name_buf[0..nm.len :0];
+        const op0 = gfs.core.clock.monotonicNs();
+        const fd_rc = linux.openat(dfd, nmz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        if (linux.errno(fd_rc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(fd_rc));
+        _ = linux.close(@intCast(fd_rc));
+        lats[i] = gfs.core.clock.monotonicNs() -| op0;
+    }
+    const dt_create_ns = @max(@as(u64, 1), gfs.core.clock.monotonicNs() -| t_create0);
+    std.mem.sort(u64, lats, {}, std.sort.asc(u64));
+    const create_ops_s = (@as(u128, n_files) * std.time.ns_per_s) / dt_create_ns;
+    const p50_us = lats[n_files / 2] / 1000;
+    const p99_us = lats[@min(n_files - 1, (n_files * 99) / 100)] / 1000;
+
+    // Stat pass
+    const t_stat0 = gfs.core.clock.monotonicNs();
+    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+    for (0..n_files) |i| {
+        const nm = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], ".dgfs-bench-{d}.tmp", .{i}) catch unreachable;
+        name_buf[nm.len] = 0;
+        const nmz: [:0]const u8 = name_buf[0..nm.len :0];
+        _ = linux.statx(dfd, nmz.ptr, 0, linux.STATX.BASIC_STATS, &stx);
+    }
+    const dt_stat_ns = @max(@as(u64, 1), gfs.core.clock.monotonicNs() -| t_stat0);
+    const stat_ops_s = (@as(u128, n_files) * std.time.ns_per_s) / dt_stat_ns;
+
+    // Unlink pass
+    const t_unlink0 = gfs.core.clock.monotonicNs();
+    for (0..n_files) |i| {
+        const nm = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], ".dgfs-bench-{d}.tmp", .{i}) catch unreachable;
+        name_buf[nm.len] = 0;
+        const nmz: [:0]const u8 = name_buf[0..nm.len :0];
+        _ = linux.unlinkat(dfd, nmz.ptr, 0);
+    }
+    const dt_unlink_ns = @max(@as(u64, 1), gfs.core.clock.monotonicNs() -| t_unlink0);
+    const unlink_ops_s = (@as(u128, n_files) * std.time.ns_per_s) / dt_unlink_ns;
+
+    try stdout.print("  Metadata create: {d:>7} ops/s  (p50={d} us, p99={d} us)\n", .{ create_ops_s, p50_us, p99_us });
+    try stdout.print("  Metadata stat:   {d:>7} ops/s\n", .{stat_ops_s});
+    try stdout.print("  Metadata unlink: {d:>7} ops/s\n", .{unlink_ops_s});
+
+    // 2. Sequential 1 MiB write + fsync + read throughput!
+    const buf = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(buf);
+    @memset(buf, 0xA5);
+
+    const io_fd_rc = linux.openat(dfd, ".dgfs-bench-seq.bin", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(io_fd_rc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(io_fd_rc));
+    const io_fd: linux.fd_t = @intCast(io_fd_rc);
+    defer {
+        _ = linux.close(io_fd);
+        _ = linux.unlinkat(dfd, ".dgfs-bench-seq.bin", 0);
+    }
+
+    const total_bytes: u64 = @as(u64, size_mb) * 1024 * 1024;
+    const t_w0 = gfs.core.clock.monotonicNs();
+    var off: u64 = 0;
+    while (off < total_bytes) : (off += buf.len) {
+        const wrc = linux.pwrite(io_fd, buf.ptr, buf.len, @intCast(off));
+        if (linux.errno(wrc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(wrc));
+    }
+    _ = linux.fsync(io_fd);
+    const dt_w_ns = @max(@as(u64, 1), gfs.core.clock.monotonicNs() -| t_w0);
+    const write_mbs = (@as(u128, total_bytes) * std.time.ns_per_s) / (dt_w_ns * 1024 * 1024);
+
+    const t_r0 = gfs.core.clock.monotonicNs();
+    off = 0;
+    while (off < total_bytes) : (off += buf.len) {
+        const rrc = linux.pread(io_fd, buf.ptr, buf.len, @intCast(off));
+        if (linux.errno(rrc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(rrc));
+    }
+    const dt_r_ns = @max(@as(u64, 1), gfs.core.clock.monotonicNs() -| t_r0);
+    const read_mbs = (@as(u128, total_bytes) * std.time.ns_per_s) / (dt_r_ns * 1024 * 1024);
+
+    try stdout.print("  Seq Write+fsync: {d:>7} MiB/s  ({d} MiB in {d} ms)\n", .{ write_mbs, size_mb, dt_w_ns / std.time.ns_per_ms });
+    try stdout.print("  Seq Read:        {d:>7} MiB/s  ({d} MiB in {d} ms)\n", .{ read_mbs, size_mb, dt_r_ns / std.time.ns_per_ms });
+}
+
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
-        \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS + S3/RustFS)
+        \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS/SMB + S3/RustFS)
         \\
         \\Usage:
         \\  dgfs keygen  --out <0600-keyfile>
@@ -962,9 +1129,11 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs backend <add|remove|list|scan> --pd <ip:port> ...
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
         \\  dgfs fsck    --pd <ip:port> --cluster-pubkey <hex> [--repair]
+        \\  dgfs status  --pd <ip:port> --cluster-pubkey <hex> [--ns <id>]
+        \\  dgfs bench   <mounted-dir> [--files <N>] [--size-mb <M>]
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
         \\               [--map <id|name>=<local_path>] [--peer-listen <ip:port> --member-key <0600-keyfile>]
-        \\               [--wal-dir <dir>] [--webui | -o webui,webui_bind=...,webui_ro,webui_token_file=...] [--ro] <mountpoint>
+        \\               [--wal-dir <dir>] [--webui | -o webui,webui_bind=...,webui_tls=auto|pem,webui_tls_cert=...,webui_tls_key=...] [--ro] <mountpoint>
         \\  dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--wal-dir <dir>] [--member-id <id>]
         \\  dgfs --version
         \\  dgfs --help

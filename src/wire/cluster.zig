@@ -22,6 +22,7 @@ const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const errors = @import("../core/errors.zig");
+const harden = @import("../core/harden.zig");
 const counters = @import("../core/counters.zig");
 const rbac = @import("../core/rbac.zig");
 const fuzzkit = @import("../core/fuzzkit.zig");
@@ -279,6 +280,7 @@ pub const PeerConn = struct {
         const addr = Io.net.IpAddress.parseLiteral(addr_str) catch return error.InvalidArgument;
         const stream = addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return error.ConnectionRefused;
         errdefer stream.close(io);
+        harden.setTcpNoDelay(stream.socket.handle);
         return handshake(stream, io, true, my_member_id, my_principal_id, my_kp, policy, now_ns);
     }
 
@@ -292,6 +294,7 @@ pub const PeerConn = struct {
         policy: *const rbac.PolicyTable,
         now_ns: i64,
     ) errors.Error!PeerConn {
+        harden.setTcpNoDelay(stream.socket.handle);
         return handshake(stream, io, false, my_member_id, my_principal_id, my_kp, policy, now_ns);
     }
 

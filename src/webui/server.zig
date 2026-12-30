@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const clock = @import("../core/clock.zig");
 const counters = @import("../core/counters.zig");
 const errors = @import("../core/errors.zig");
+const harden = @import("../core/harden.zig");
 const knobs = @import("../core/knobs.zig");
 const log = @import("../core/log.zig");
 const rbac = @import("../core/rbac.zig");
@@ -41,6 +42,7 @@ const fuse_session = @import("../fuse/session.zig");
 
 const http = @import("http.zig");
 const auth_mod = @import("auth.zig");
+const tls_mod = @import("tls.zig");
 
 const ASSET_INDEX_HTML = @embedFile("assets/index.html");
 const ASSET_STYLE_CSS = @embedFile("assets/style.css");
@@ -57,10 +59,26 @@ pub const stats = struct {
     pub var webui_mem_bytes: counters.Gauge = .{};
 };
 
+pub const TlsMode = enum {
+    off,
+    auto,
+    pem,
+
+    pub fn parse(s: []const u8) ?TlsMode {
+        if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "0") or std.ascii.eqlIgnoreCase(s, "false")) return .off;
+        if (std.ascii.eqlIgnoreCase(s, "auto") or std.ascii.eqlIgnoreCase(s, "1") or std.ascii.eqlIgnoreCase(s, "true")) return .auto;
+        if (std.ascii.eqlIgnoreCase(s, "pem")) return .pem;
+        return null;
+    }
+};
+
 pub const ServerConfig = struct {
     bind_addr: []const u8 = "127.0.0.1:9443",
     read_only: bool = false,
     insecure_nonloopback: bool = false,
+    tls_mode: TlsMode = .off,
+    tls_cert_path: []const u8 = "",
+    tls_key_path: []const u8 = "",
     mountpoint: []const u8 = "/mnt/dgfs",
     wal_dir: []const u8 = "",
     peer_addr: []const u8 = "standalone",
@@ -77,6 +95,7 @@ pub const WebServer = struct {
     fs: *posix_fs.PosixFs,
     auth: *auth_mod.AuthManager,
     materializer: ?*materializer_mod.Materializer = null,
+    tls_identity: ?*tls_mod.ServerIdentity = null,
     cfg: ServerConfig,
     start_s: u64,
     listen_addr_str: []u8,
@@ -88,6 +107,10 @@ pub const WebServer = struct {
     active_fd_mu: Io.Mutex = .init,
     active_fds: std.ArrayList(linux.fd_t) = .empty,
 
+    pub fn isTls(self: *const WebServer) bool {
+        return self.tls_identity != null;
+    }
+
     pub fn start(
         gpa: Allocator,
         io: Io,
@@ -96,10 +119,25 @@ pub const WebServer = struct {
         materializer: ?*materializer_mod.Materializer,
         cfg: ServerConfig,
     ) errors.Error!*WebServer {
-        // Charter §10.1 fail-closed law: non-loopback refuses plain HTTP unless explicitly opted in!
-        if (!auth_mod.isLoopbackBind(cfg.bind_addr) and !cfg.insecure_nonloopback) {
-            log.err("webui: refusing non-loopback plain HTTP bind '{s}' (pass --webui-insecure-nonloopback or GFS_WEBUI_INSECURE_NONLOOPBACK=1 behind a TLS proxy, or bind loopback 127.0.0.1)", .{cfg.bind_addr});
+        const eff_tls: TlsMode = if (cfg.tls_cert_path.len > 0 or cfg.tls_key_path.len > 0) .pem else cfg.tls_mode;
+
+        // Charter §10.1 fail-closed law: non-loopback refuses plain HTTP unless TLS or explicit opt-in is enabled!
+        if (!auth_mod.isLoopbackBind(cfg.bind_addr) and eff_tls == .off and !cfg.insecure_nonloopback) {
+            log.err("webui: refusing non-loopback plain HTTP bind '{s}' (enable TLS with -o webui_tls=auto or --webui-tls-cert/--webui-tls-key, or pass --webui-insecure-nonloopback behind a TLS proxy)", .{cfg.bind_addr});
             return error.AuthRequired;
+        }
+
+        var tls_id: ?*tls_mod.ServerIdentity = null;
+        errdefer if (tls_id) |tid| tid.deinit();
+        switch (eff_tls) {
+            .off => {},
+            .auto => {
+                tls_id = try tls_mod.ServerIdentity.generateSelfSigned(gpa, io, tls_mod.parseBindIpv4(cfg.bind_addr));
+            },
+            .pem => {
+                if (cfg.tls_cert_path.len == 0 or cfg.tls_key_path.len == 0) return error.InvalidArgument;
+                tls_id = try tls_mod.ServerIdentity.loadPemFiles(gpa, cfg.tls_cert_path, cfg.tls_key_path);
+            },
         }
 
         const bind_ip = Io.net.IpAddress.parseLiteral(cfg.bind_addr) catch return error.InvalidArgument;
@@ -121,13 +159,19 @@ pub const WebServer = struct {
             .fs = fs,
             .auth = auth,
             .materializer = materializer,
+            .tls_identity = tls_id,
             .cfg = cfg,
             .start_s = clock.realtimeCoarseS(),
             .listen_addr_str = actual_addr,
             .server = srv,
         };
         self.accept_thread = std.Thread.spawn(.{}, acceptLoop, .{self}) catch return error.Unexpected;
-        log.info("dgfs Web UI & POSIX File Manager listening on http://{s} (ro={})", .{ actual_addr, cfg.read_only });
+        log.info("dgfs Web UI & POSIX File Manager listening on {s}://{s} (ro={}, tls={s})", .{
+            if (tls_id != null) "https" else "http",
+            actual_addr,
+            cfg.read_only,
+            @tagName(eff_tls),
+        });
         return self;
     }
 
@@ -152,6 +196,7 @@ pub const WebServer = struct {
             self.io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch {};
         }
 
+        if (self.tls_identity) |tid| tid.deinit();
         self.active_fds.deinit(self.gpa);
         self.server.deinit(self.io);
         self.gpa.free(self.listen_addr_str);
@@ -197,6 +242,7 @@ pub const WebServer = struct {
         const self = task.srv;
         const stream = task.stream;
         const fd: linux.fd_t = stream.socket.handle;
+        harden.setTcpNoDelay(fd);
         self.gpa.destroy(task);
         defer _ = self.active_handlers.fetchSub(1, .acq_rel);
         defer stream.close(self.io);
@@ -220,13 +266,22 @@ pub const WebServer = struct {
 
         if (self.stop.load(.acquire)) return;
 
+        var tls_conn_opt: ?tls_mod.Tls13Conn = null;
+        defer if (tls_conn_opt) |*tc| {
+            tc.sendCloseNotify();
+            tc.deinit();
+        };
+        var tx: http.Transport = if (self.tls_identity) |tid| blk: {
+            tls_conn_opt = tls_mod.Tls13Conn.accept(self.gpa, self.io, stream, tid) catch return;
+            break :blk .{ .tls = &tls_conn_opt.? };
+        } else .{ .plain = &stream };
+
         // Read bounded HTTP/1.1 header block (plus any initial body bytes that arrived in the same packet).
         var hbuf: [http.MAX_HEADER_BYTES]u8 = undefined;
         var total: usize = 0;
         var hdr_end: ?usize = null;
         while (total < hbuf.len) {
-            var iov = [_][]u8{hbuf[total..]};
-            const n = stream.read(self.io, &iov) catch return;
+            const n = tx.read(self.io, hbuf[total..]) catch return;
             if (n == 0) return;
             total += n;
             if (std.mem.indexOf(u8, hbuf[0..total], "\r\n\r\n")) |he| {
@@ -235,12 +290,12 @@ pub const WebServer = struct {
             }
         }
         const he = hdr_end orelse {
-            http.sendJsonError(&stream, self.io, self.gpa, "431 Request Header Fields Too Large", "HTTP headers exceed 16 KiB limit");
+            http.sendJsonError(&tx, self.io, self.gpa, "431 Request Header Fields Too Large", "HTTP headers exceed 16 KiB limit");
             return;
         };
 
         const req = http.parseRequestHead(hbuf[0..he]) catch {
-            http.sendJsonError(&stream, self.io, self.gpa, "400 Bad Request", "malformed HTTP/1.1 request");
+            http.sendJsonError(&tx, self.io, self.gpa, "400 Bad Request", "malformed HTTP/1.1 request");
             return;
         };
         stats.webui_requests.inc();
@@ -248,7 +303,7 @@ pub const WebServer = struct {
         const initial_body = hbuf[he + 4 .. total];
         const ip_key: u64 = 1; // Local/LAN rate-limit bucket key
 
-        self.routeRequest(&stream, req, initial_body, ip_key);
+        self.routeRequest(&tx, req, initial_body, ip_key);
     }
 
     fn reserveStreamBuf(bytes: u64) bool {
@@ -265,7 +320,7 @@ pub const WebServer = struct {
         _ = stats.webui_mem_bytes.sub(bytes);
     }
 
-    fn readSmallBody(self: *WebServer, stream: *const Io.net.Stream, initial: []const u8, content_len: u64) errors.Error![]u8 {
+    fn readSmallBody(self: *WebServer, stream: *http.Transport, initial: []const u8, content_len: u64) errors.Error![]u8 {
         if (content_len > http.MAX_JSON_BODY) return error.ValueTooLarge;
         const cl: usize = @intCast(content_len);
         const buf = self.gpa.alloc(u8, cl) catch return error.OutOfMemory;
@@ -274,8 +329,7 @@ pub const WebServer = struct {
         if (copy0 > 0) @memcpy(buf[0..copy0], initial[0..copy0]);
         var got = copy0;
         while (got < cl) {
-            var iov = [_][]u8{buf[got..cl]};
-            const n = stream.read(self.io, &iov) catch return error.ConnectionLost;
+            const n = stream.read(self.io, buf[got..cl]) catch return error.ConnectionLost;
             if (n == 0) return error.ShortRead;
             got += n;
         }
@@ -286,7 +340,7 @@ pub const WebServer = struct {
     // HTTP Router
     // -----------------------------------------------------------------------
 
-    fn routeRequest(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, ip_key: u64) void {
+    fn routeRequest(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, ip_key: u64) void {
         // 1. Public static embedded SPA assets (single-binary, zero external CDN).
         if (req.method == .GET or req.method == .HEAD) {
             if (std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html")) {
@@ -388,7 +442,7 @@ pub const WebServer = struct {
     // Auth & Observability Handlers
     // -----------------------------------------------------------------------
 
-    fn handleLogin(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, ip_key: u64) void {
+    fn handleLogin(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, ip_key: u64) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -411,7 +465,8 @@ pub const WebServer = struct {
         };
 
         var hdr_buf: [256]u8 = undefined;
-        const cookie_hdr = std.fmt.bufPrint(&hdr_buf, "Set-Cookie: dgfs_sid={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400\r\n", .{res.sid}) catch return;
+        const sec_attr: []const u8 = if (stream.isTls()) "; Secure" else "";
+        const cookie_hdr = std.fmt.bufPrint(&hdr_buf, "Set-Cookie: dgfs_sid={s}; HttpOnly; SameSite=Strict{s}; Path=/; Max-Age=86400\r\n", .{ res.sid, sec_attr }) catch return;
 
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
@@ -424,7 +479,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", cookie_hdr, out.written());
     }
 
-    fn handleAuthMe(self: *WebServer, stream: *const Io.net.Stream, session: auth_mod.Session) void {
+    fn handleAuthMe(self: *WebServer, stream: *http.Transport, session: auth_mod.Session) void {
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
         const w = &out.writer;
@@ -563,7 +618,7 @@ pub const WebServer = struct {
             identity_mod.stats.backend_identity_mismatches.load(),
         }) catch return error.OutOfMemory;
 
-        w.print("\"webui\":{{\"requests\":{d},\"sse_clients\":{d},\"upload_bytes\":{d},\"download_bytes\":{d},\"auth_failures\":{d},\"posix_denials\":{d},\"shed_throttles\":{d},\"mem_bytes\":{d},\"mem_cap_bytes\":{d}}},", .{
+        w.print("\"webui\":{{\"requests\":{d},\"sse_clients\":{d},\"upload_bytes\":{d},\"download_bytes\":{d},\"auth_failures\":{d},\"posix_denials\":{d},\"shed_throttles\":{d},\"mem_bytes\":{d},\"mem_cap_bytes\":{d},\"tls\":{},\"tls_handshakes_ok\":{d},\"tls_handshakes_failed\":{d}}},", .{
             stats.webui_requests.load(),
             stats.webui_sse_clients.load(),
             stats.webui_upload_bytes.load(),
@@ -573,6 +628,9 @@ pub const WebServer = struct {
             stats.webui_shed_throttles.load(),
             stats.webui_mem_bytes.load(),
             MAX_WEBUI_STREAM_MEM,
+            self.tls_identity != null,
+            tls_mod.stats.tls_handshakes_ok.load(),
+            tls_mod.stats.tls_handshakes_failed.load(),
         }) catch return error.OutOfMemory;
 
         // Backends list
@@ -623,7 +681,7 @@ pub const WebServer = struct {
         return out.toOwnedSlice() catch return error.OutOfMemory;
     }
 
-    fn handleStats(self: *WebServer, stream: *const Io.net.Stream) void {
+    fn handleStats(self: *WebServer, stream: *http.Transport) void {
         const json = self.buildStatsJson() catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -632,30 +690,28 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", json);
     }
 
-    fn handleEventsSse(self: *WebServer, stream: *const Io.net.Stream) void {
+    fn handleEventsSse(self: *WebServer, stream: *http.Transport) void {
         _ = stats.webui_sse_clients.add(1);
         defer _ = stats.webui_sse_clients.sub(1);
 
-        var wbuf: [4096]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        const w = &sw.interface;
-        w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n") catch return;
-        http.writeSecurityHeaders(w, false) catch return;
-        w.writeAll("\r\n") catch return;
-        w.flush() catch return;
+        var hdr_buf: [2048]u8 = undefined;
+        var hw = Io.Writer.fixed(&hdr_buf);
+        hw.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n") catch return;
+        http.writeSecurityHeaders(&hw, false, stream.isTls()) catch return;
+        hw.writeAll("\r\n") catch return;
+        stream.writeAll(self.io, hw.buffered()) catch return;
 
         while (!self.stop.load(.acquire)) {
             const json = self.buildStatsJson() catch break;
             defer self.gpa.free(json);
-            w.writeAll("event: stats\ndata: ") catch break;
-            w.writeAll(json) catch break;
-            w.writeAll("\n\n") catch break;
-            w.flush() catch break;
+            stream.writeAll(self.io, "event: stats\ndata: ") catch break;
+            stream.writeAll(self.io, json) catch break;
+            stream.writeAll(self.io, "\n\n") catch break;
             self.io.sleep(Io.Duration.fromMilliseconds(1000), .awake) catch break;
         }
     }
 
-    fn handleRbac(self: *WebServer, stream: *const Io.net.Stream) void {
+    fn handleRbac(self: *WebServer, stream: *http.Transport) void {
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
         const w = &out.writer;
@@ -680,7 +736,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", out.written());
     }
 
-    fn handleQuotas(self: *WebServer, stream: *const Io.net.Stream) void {
+    fn handleQuotas(self: *WebServer, stream: *http.Transport) void {
         const qm = quota_mod.QuotaManager.init(self.gpa, self.fs.store, self.fs.ns_id);
         var list = qm.listQuotas(self.io, self.gpa) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
@@ -720,7 +776,7 @@ pub const WebServer = struct {
         }
     }
 
-    fn handleReconcile(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleReconcile(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         if (!session.is_admin) {
             http.sendJsonError(stream, self.io, self.gpa, "403 Forbidden", "admin role required to scan backends");
             return;
@@ -750,7 +806,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", body);
     }
 
-    fn handleFsck(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsck(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         if (!session.is_admin) {
             http.sendJsonError(stream, self.io, self.gpa, "403 Forbidden", "admin role required to run online fsck");
             return;
@@ -782,7 +838,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", body);
     }
 
-    fn handleMaterializeAll(self: *WebServer, stream: *const Io.net.Stream, session: auth_mod.Session) void {
+    fn handleMaterializeAll(self: *WebServer, stream: *http.Transport, session: auth_mod.Session) void {
         if (!session.is_admin) {
             http.sendJsonError(stream, self.io, self.gpa, "403 Forbidden", "admin role required to trigger cluster materialization");
             return;
@@ -918,7 +974,7 @@ pub const WebServer = struct {
     // File Manager API Handlers
     // -----------------------------------------------------------------------
 
-    fn handleFsList(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsList(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "invalid path query");
             return;
@@ -979,7 +1035,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", out.written());
     }
 
-    fn handleFsStat(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsStat(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1003,7 +1059,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", out.written());
     }
 
-    fn handleFsDownload(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsDownload(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1055,23 +1111,21 @@ pub const WebServer = struct {
         const chunk = self.gpa.alloc(u8, http.STREAM_CHUNK_BYTES) catch return;
         defer self.gpa.free(chunk);
 
-        var wbuf: [4096]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        const w = &sw.interface;
-
+        var hdr_buf: [2048]u8 = undefined;
+        var hw = Io.Writer.fixed(&hdr_buf);
         if (partial) {
-            w.print("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\n", .{ range_start, end_incl, st.rec.size }) catch return;
+            hw.print("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\n", .{ range_start, end_incl, st.rec.size }) catch return;
         } else {
-            w.writeAll("HTTP/1.1 200 OK\r\n") catch return;
+            hw.writeAll("HTTP/1.1 200 OK\r\n") catch return;
         }
-        w.print("Content-Type: {s}\r\nContent-Length: {d}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n", .{ ctype, total_len }) catch return;
+        hw.print("Content-Type: {s}\r\nContent-Length: {d}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n", .{ ctype, total_len }) catch return;
         if (dl_flag != null) {
             const fname = cpath[(std.mem.lastIndexOfScalar(u8, cpath, '/') orelse 0) + 1 ..];
-            w.print("Content-Disposition: attachment; filename=\"{s}\"\r\n", .{fname}) catch return;
+            hw.print("Content-Disposition: attachment; filename=\"{s}\"\r\n", .{fname}) catch return;
         }
-        http.writeSecurityHeaders(w, true) catch return;
-        w.writeAll("\r\n") catch return;
-        w.flush() catch return;
+        http.writeSecurityHeaders(&hw, true, stream.isTls()) catch return;
+        hw.writeAll("\r\n") catch return;
+        stream.writeAll(self.io, hw.buffered()) catch return;
 
         if (req.method == .HEAD or total_len == 0) return;
 
@@ -1080,14 +1134,13 @@ pub const WebServer = struct {
             const want: usize = @intCast(@min(@as(u64, chunk.len), total_len - sent));
             const got = self.fs.read(self.io, st.ino, range_start + sent, chunk[0..want]) catch break;
             if (got == 0) break;
-            w.writeAll(chunk[0..got]) catch break;
+            stream.writeAll(self.io, chunk[0..got]) catch break;
             sent += got;
             stats.webui_download_bytes.add(got);
         }
-        w.flush() catch {};
     }
 
-    fn handleFsUpload(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsUpload(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1179,8 +1232,7 @@ pub const WebServer = struct {
         // Stream remaining bytes in bounded 256 KiB chunks!
         while (written_total < cl) {
             const want: usize = @intCast(@min(@as(u64, buf.len), cl - written_total));
-            var iov = [_][]u8{buf[0..want]};
-            const n = stream.read(self.io, &iov) catch {
+            const n = stream.read(self.io, buf[0..want]) catch {
                 http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "upload connection closed prematurely");
                 return;
             };
@@ -1199,7 +1251,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", resp);
     }
 
-    fn handleFsMkdir(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsMkdir(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1239,7 +1291,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "201 Created", "", out.written());
     }
 
-    fn handleFsRename(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsRename(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1301,7 +1353,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
-    fn handleFsCopy(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsCopy(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1382,7 +1434,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "201 Created", "", "{\"ok\":true}");
     }
 
-    fn handleFsSymlink(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsSymlink(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1419,7 +1471,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "201 Created", "", "{\"ok\":true}");
     }
 
-    fn handleFsLink(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsLink(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1484,7 +1536,7 @@ pub const WebServer = struct {
         }
     }
 
-    fn handleFsRemove(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsRemove(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1537,7 +1589,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
-    fn handleFsAttrs(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsAttrs(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1605,7 +1657,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
-    fn handleFsSetXattr(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+    fn handleFsSetXattr(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
@@ -1638,7 +1690,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
-    fn handleFsDelXattr(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsDelXattr(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1669,7 +1721,7 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
-    fn handleFsMaterializeOne(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+    fn handleFsMaterializeOne(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
         const raw_path = (http.queryParamAlloc(self.gpa, req.query, "path") catch null) orelse {
             http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing path");
             return;
@@ -1707,15 +1759,14 @@ pub const WebServer = struct {
     }
 };
 
-fn sendStatic(stream: *const Io.net.Stream, io: Io, content_type: []const u8, body: []const u8, head_only: bool) void {
-    var wbuf: [4096]u8 = undefined;
-    var sw = stream.writer(io, &wbuf);
-    const w = &sw.interface;
-    w.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n", .{ content_type, body.len }) catch return;
-    http.writeSecurityHeaders(w, false) catch return;
-    w.writeAll("\r\n") catch return;
-    if (!head_only) w.writeAll(body) catch return;
-    w.flush() catch {};
+fn sendStatic(stream: *http.Transport, io: Io, content_type: []const u8, body: []const u8, head_only: bool) void {
+    var hdr_buf: [2048]u8 = undefined;
+    var hw = Io.Writer.fixed(&hdr_buf);
+    hw.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n", .{ content_type, body.len }) catch return;
+    http.writeSecurityHeaders(&hw, false, stream.isTls()) catch return;
+    hw.writeAll("\r\n") catch return;
+    stream.writeAll(io, hw.buffered()) catch return;
+    if (!head_only and body.len > 0) stream.writeAll(io, body) catch return;
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,4 +1900,50 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     defer gpa.free(st_resp);
     try testing.expect(std.mem.indexOf(u8, st_resp, "200 OK") != null);
     try testing.expect(std.mem.indexOf(u8, st_resp, "\"local-nvme\"") != null);
+
+    // 9. Native Pure-Zig TLS 1.3 HTTPS server test (`tls_mode = .auto`) via real Zig std.crypto.tls.Client!
+    const https_srv = try WebServer.start(gpa, io, fs, auth, null, .{
+        .bind_addr = "127.0.0.1:0",
+        .tls_mode = .auto,
+        .mountpoint = "/mnt/dgfs",
+    });
+    defer https_srv.deinit();
+    try testing.expect(https_srv.isTls());
+
+    const tls_addr = try Io.net.IpAddress.parseLiteral(https_srv.listen_addr_str);
+    const cs = try tls_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer cs.close(io);
+    var net_rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var net_wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var net_r = cs.reader(io, &net_rbuf);
+    var net_w = cs.writer(io, &net_wbuf);
+    var tls_rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var tls_wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var tc = try std.crypto.tls.Client.init(&net_r.interface, &net_w.interface, .{
+        .host = .{ .explicit = "localhost" },
+        .ca = .self_signed,
+        .read_buffer = &tls_rbuf,
+        .write_buffer = &tls_wbuf,
+        .entropy = blk: {
+            var e: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+            io.random(&e);
+            break :blk &e;
+        },
+        .realtime_now = Io.Timestamp.fromNanoseconds(1_767_120_000 * std.time.ns_per_s),
+    });
+    try tc.writer.writeAll(admin_req);
+    try tc.writer.flush();
+    try net_w.interface.flush();
+
+    var tls_resp: std.ArrayList(u8) = .empty;
+    defer tls_resp.deinit(gpa);
+    var rchunk: [2048]u8 = undefined;
+    while (true) {
+        const n = tc.reader.readSliceShort(&rchunk) catch break;
+        if (n == 0) break;
+        try tls_resp.appendSlice(gpa, rchunk[0..n]);
+    }
+    try testing.expect(std.mem.indexOf(u8, tls_resp.items, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, tls_resp.items, "Strict-Transport-Security:") != null);
+    try testing.expect(std.mem.indexOf(u8, tls_resp.items, "\"tls\":true") != null);
 }

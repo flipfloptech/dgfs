@@ -117,13 +117,13 @@ rm -f /tmp/dgfs-c2.key
 
 log "Cluster root pubkey: $ADMIN_PUB"
 
-# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh + NVMe WAL + Embedded Web UI!).
-log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh + NVMe WAL + Embedded Web UI on 10.60.0.13:9443)..."
+# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh + NVMe WAL + Embedded TLS 1.3 Web UI!).
+log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh + NVMe WAL + Pure-Zig TLS 1.3 Web UI on https://10.60.0.13:9443)..."
 incus exec dgfs-client -- bash -euo pipefail -c "
 rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
 nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --ns $NS_ID --cluster-pubkey $ADMIN_PUB --principal-id 100 \
     --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key --wal-dir /var/lib/dgfs-wal \
-    -o webui,webui_bind=10.60.0.13:9443,webui_insecure_nonloopback,webui_uid=0,webui_gid=0 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+    -o webui,webui_bind=10.60.0.13:9443,webui_tls=auto,webui_uid=0,webui_gid=0 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -384,37 +384,48 @@ incus exec dgfs-client2 -- grep -qx "cross-backend-local-to-rustfs" /mnt/dgfs/s3
 incus exec dgfs-client  -- test ! -e /var/lib/dgfs-local/migrate.txt
 log "PASS: Cross-backend move migrated local->RustFS cleanly and removed source file!"
 
-# 12. Rung 6 LIVE EMBEDDED WEB UI & POSIX FILE MANAGER VERIFICATION (http://10.60.0.13:9443)!
-log "Testing Rung 6: Embedded Web UI SPA, auth/CSRF, live telemetry, and File Manager API on 10.60.0.13:9443..."
+# 12. Rung 6 + Rung 8 LIVE EMBEDDED PURE-ZIG TLS 1.3 HTTPS WEB UI & POSIX FILE MANAGER (https://10.60.0.13:9443)!
+log "Testing Rung 6/8: Pure-Zig RFC 8446 TLS 1.3 HTTPS (OpenSSL 4 + Python ssl), auth/CSRF, live telemetry & File Manager on https://10.60.0.13:9443..."
+incus exec dgfs-client -- bash -euo pipefail -c '
+TLS_INFO=$(openssl s_client -connect 10.60.0.13:9443 -tls1_3 -brief </dev/null 2>&1 || true)
+echo "$TLS_INFO"
+echo "$TLS_INFO" | grep -q "Protocol version: TLSv1.3"
+'
+log "PASS: OpenSSL 4.1.0 negotiated real TLSv1.3 directly with pure-Zig dgfs Web UI (zero OpenSSL in dgfs)!"
+
 WEBUI_TOKEN=$(incus exec dgfs-client -- awk '/bootstrap token:/ {gsub(/\)/, "", $NF); print $NF}' /tmp/dgfs-mount.log)
 [[ -n "$WEBUI_TOKEN" ]]
 incus exec dgfs-client2 -- python3 - "$WEBUI_TOKEN" <<'PY'
-import sys, json, urllib.request, urllib.error, http.cookiejar
+import sys, json, ssl, urllib.request, urllib.error, http.cookiejar
 
 token = sys.argv[1]
-base = "http://10.60.0.13:9443"
+base = "https://10.60.0.13:9443"
+tls_ctx = ssl._create_unverified_context()
+https_handler = urllib.request.HTTPSHandler(context=tls_ctx)
+plain_opener = urllib.request.build_opener(https_handler)
 
-# 1. Embedded SPA HTML, CSS, JS served with strict security headers!
+# 1. Embedded SPA HTML, CSS, JS served over TLS 1.3 with HSTS + strict security headers!
 for path, marker in [("/", "Distributed Global File System"), ("/assets/style.css", "--bg-0"), ("/assets/app.js", "EventSource")]:
-    with urllib.request.urlopen(base + path, timeout=10) as r:
+    with plain_opener.open(base + path, timeout=10) as r:
         assert r.status == 200
         assert r.headers.get("X-Frame-Options") == "DENY"
         assert "Content-Security-Policy" in r.headers
+        assert "Strict-Transport-Security" in r.headers
         body = r.read().decode("utf-8")
         assert marker in body, f"missing {marker} in {path}"
-print("PASS: Embedded single-binary SPA (HTML/CSS/JS) served with strict CSP + X-Frame-Options!")
+print("PASS: Embedded single-binary SPA served over native TLS 1.3 with HSTS + CSP + X-Frame-Options!")
 
 # 2. Unauthenticated /api/v1/stats MUST return 401!
 try:
-    urllib.request.urlopen(base + "/api/v1/stats", timeout=10)
+    plain_opener.open(base + "/api/v1/stats", timeout=10)
     raise AssertionError("FAIL: unauthenticated /api/v1/stats succeeded!")
 except urllib.error.HTTPError as e:
     assert e.code == 401
 print("PASS: Unauthenticated /api/v1/stats refused with 401 Unauthorized!")
 
-# 3. Cookie login + CSRF enforcement!
+# 3. Cookie login + Secure attribute + CSRF enforcement!
 cj = http.cookiejar.CookieJar()
-opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+opener = urllib.request.build_opener(https_handler, urllib.request.HTTPCookieProcessor(cj))
 login_req = urllib.request.Request(
     base + "/api/v1/auth/login",
     data=json.dumps({"token": token}).encode(),
@@ -422,6 +433,7 @@ login_req = urllib.request.Request(
     method="POST",
 )
 with opener.open(login_req, timeout=10) as r:
+    assert "Secure" in (r.headers.get("Set-Cookie") or ""), f"missing Secure cookie flag: {r.headers.get('Set-Cookie')}"
     login_data = json.loads(r.read().decode())
 csrf = login_data["csrf_token"]
 assert len(csrf) == 32
@@ -438,15 +450,16 @@ try:
     raise AssertionError("FAIL: cookie POST without CSRF succeeded!")
 except urllib.error.HTTPError as e:
     assert e.code == 403
-print("PASS: Cookie login + X-CSRF-Token enforcement verified (403 without CSRF)!")
+print("PASS: HTTPS Secure cookie login + X-CSRF-Token enforcement verified (403 without CSRF)!")
 
-# 4. Live telemetry JSON reports real FUSE, TiKV 1PC, WAL, UploadPartCopy, and all 3 backends!
+# 4. Live telemetry JSON reports real FUSE, TiKV 1PC, WAL, TLS 1.3, and all 3 backends!
 with opener.open(base + "/api/v1/stats", timeout=10) as r:
     stats = json.loads(r.read().decode())
 assert stats["tripwires"]["total"] == 0, f"tripwires fired: {stats['tripwires']}"
+assert stats["webui"]["tls"] is True and stats["webui"]["tls_handshakes_ok"] >= 1
 assert len(stats["backends"]) == 3
 assert stats["fuse"]["requests"] > 0
-print(f"PASS: Live /api/v1/stats ok (fuse_ops={stats['fuse']['requests']}, 1pc={stats['tikv']['one_pc_commits']}, backends=3, tripwires=0)")
+print(f"PASS: Live HTTPS /api/v1/stats ok (tls=True, handshakes={stats['webui']['tls_handshakes_ok']}, fuse_ops={stats['fuse']['requests']}, 1pc={stats['tikv']['one_pc_commits']}, backends=3, tripwires=0)")
 
 # 5. File Manager API: upload into /s3, set xattr, Range 206 download, list with backend badges!
 up_req = urllib.request.Request(
@@ -477,7 +490,7 @@ with opener.open(base + "/api/v1/fs/stat?path=%2Fs3%2Fwebui-note.txt", timeout=1
 assert st["backend_name"] == "rustfs-s3"
 assert st["sync_state"] == "wal_staged"
 assert any(x["name"] == "user.source" and x["value"] == "webui" for x in st["xattrs"])
-print("PASS: Web UI File Manager upload, xattr, Range 206 download, and WAL sync badge verified!")
+print("PASS: Web UI File Manager upload, xattr, Range 206 download, and WAL sync badge verified over TLS 1.3!")
 PY
 
 # Verify client2 sees the Web UI uploaded file immediately over FUSE (via cross-VM encrypted WAL read)!
@@ -493,19 +506,19 @@ echo "$SCAN1" | grep -q "ingested=1"
 incus exec dgfs-client  -- grep -qx "born-natively-on-nfs-server-v1" /mnt/dgfs/nfs/external-nfs.txt
 incus exec dgfs-client2 -- grep -qx "born-natively-on-nfs-server-v1" /mnt/dgfs/nfs/external-nfs.txt
 
-# External overwrite on NFS server -> live POST /api/v1/reconcile?backend=2 -> recalls peer GPFS tokens immediately!
+# External overwrite on NFS server -> live HTTPS POST /api/v1/reconcile?backend=2 -> recalls peer GPFS tokens immediately!
 incus exec dgfs-nfs -- bash -euo pipefail -c 'echo "updated-natively-on-nfs-server-v2-longer!" >/export/dgfs/external-nfs.txt'
 incus exec dgfs-client2 -- python3 - "$WEBUI_TOKEN" <<'PY'
-import sys, json, urllib.request
+import sys, json, ssl, urllib.request
 token = sys.argv[1]
 req = urllib.request.Request(
-    "http://10.60.0.13:9443/api/v1/reconcile?backend=2",
+    "https://10.60.0.13:9443/api/v1/reconcile?backend=2",
     headers={"Authorization": f"Bearer {token}"},
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=15) as r:
+with urllib.request.urlopen(req, timeout=15, context=ssl._create_unverified_context()) as r:
     rep = json.loads(r.read().decode())
-print("Live /api/v1/reconcile:", rep)
+print("Live HTTPS /api/v1/reconcile:", rep)
 assert rep["updated"] == 1, f"expected updated=1, got {rep}"
 PY
 incus exec dgfs-client2 -- grep -qx "updated-natively-on-nfs-server-v2-longer!" /mnt/dgfs/nfs/external-nfs.txt
@@ -614,4 +627,27 @@ echo 'written-via-autodiscovered-old-nfs' >/mnt/dgfs/nfs/autodiscover.txt
 incus exec dgfs-nfs -- grep -qx "written-via-autodiscovered-old-nfs" /export/dgfs/autodiscover.txt
 incus exec dgfs-nfs -- test ! -e /export/dgfs2/autodiscover.txt
 log "PASS: Multi-client overlapping mountpoints verified live (foreign local disk refused, wrong NFS export refused, /mnt/old_nfs auto-discovered)!"
-log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNGS 3..7 + MULTI-MOUNT IDENTITY) PASSED!"
+
+# 15. Rung 8 LIVE MULTI-BACKEND POSIX CONFORMANCE SUITE, `dgfs status`, & `dgfs bench`!
+log "Testing Rung 8: Multi-Backend POSIX Conformance Suite across /local, /nfs, and /s3..."
+incus file push tests/posix_conformance.py dgfs-client/tmp/posix_conformance.py --mode 0755
+incus exec dgfs-client -- python3 /tmp/posix_conformance.py /mnt/dgfs/local /mnt/dgfs/nfs /mnt/dgfs/s3
+
+log "Testing Rung 8: Operational CLI ('dgfs status' & 'dgfs bench') across /local, /nfs, /s3..."
+incus exec dgfs-client -- dgfs status --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB"
+incus exec dgfs-client -- dgfs bench /mnt/dgfs/local --files 40 --size-mb 8
+incus exec dgfs-client -- dgfs bench /mnt/dgfs/nfs   --files 40 --size-mb 8
+incus exec dgfs-client -- dgfs bench /mnt/dgfs/s3    --files 20 --size-mb 8
+
+log "Running live fio 4 KiB random read/write verification on /mnt/dgfs/{local,nfs,s3}..."
+incus exec dgfs-client -- bash -euo pipefail -c '
+for be in local nfs s3; do
+    OUT=$(fio --name="dgfs-$be" --filename="/mnt/dgfs/$be/fio-4k.bin" --rw=randrw --bs=4k --size=1M --iodepth=1 --fsync_on_close=1 --end_fsync=1 --output-format=terse 2>/dev/null)
+    RIOPS=$(echo "$OUT" | awk -F";" "{print \$8}")
+    WIOPS=$(echo "$OUT" | awk -F";" "{print \$49}")
+    rm -f "/mnt/dgfs/$be/fio-4k.bin"
+    printf "  fio 4K randrw %-6s read_iops=%-10s write_iops=%s\n" "$be:" "$RIOPS" "$WIOPS"
+done
+'
+
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNGS 3..8 COMPLETE) PASSED!"

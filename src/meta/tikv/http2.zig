@@ -14,6 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fuzzkit = @import("../../core/fuzzkit.zig");
+const harden = @import("../../core/harden.zig");
 
 pub const CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const FRAME_HEADER_LEN: usize = 9;
@@ -547,12 +548,14 @@ pub const H2ClientConn = struct {
     authority: []u8,
     mutex: Io.Mutex = .init,
     next_stream_id: u31 = 1,
+    rx_window_consumed: u32 = 0,
     hpack: HpackDecoder,
 
     pub fn connect(gpa: Allocator, io: Io, addr_str: []const u8) H2Error!*H2ClientConn {
         const addr = Io.net.IpAddress.parseLiteral(addr_str) catch return error.IoFailed;
         const tcp = addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return error.IoFailed;
         errdefer tcp.close(io);
+        harden.setTcpNoDelay(tcp.socket.handle);
 
         const self = try gpa.create(H2ClientConn);
         errdefer gpa.destroy(self);
@@ -608,20 +611,47 @@ pub const H2ClientConn = struct {
         const sid = self.next_stream_id;
         self.next_stream_id += 2;
 
-        // 1. Send HEADERS (END_HEADERS).
+        // 1+2. Coalesce HEADERS + DATA into a SINGLE TCP write for small unary RPCs
+        //      so request dispatch never splits across 2 syscalls/packets!
         const hdr_block = try encodeGrpcRequestHeaders(gpa, "http", self.authority, path);
         defer gpa.free(hdr_block);
-        try writeFrame(&self.stream, io, .{
-            .length = @intCast(hdr_block.len),
-            .frame_type = .headers,
-            .flags = FLAG_END_HEADERS,
-            .stream_id = sid,
-        }, hdr_block);
-
-        // 2. Send DATA (END_STREAM) containing gRPC-framed protobuf payload.
         const grpc_req = try encodeGrpcMessage(gpa, req_proto);
         defer gpa.free(grpc_req);
-        try self.sendDataChunked(io, sid, grpc_req, true);
+
+        if (grpc_req.len <= DEFAULT_MAX_FRAME_SIZE) {
+            const total = FRAME_HEADER_LEN + hdr_block.len + FRAME_HEADER_LEN + grpc_req.len;
+            const coalesced = try gpa.alloc(u8, total);
+            defer gpa.free(coalesced);
+            const h1 = (FrameHeader{
+                .length = @intCast(hdr_block.len),
+                .frame_type = .headers,
+                .flags = FLAG_END_HEADERS,
+                .stream_id = sid,
+            }).encode();
+            const h2 = (FrameHeader{
+                .length = @intCast(grpc_req.len),
+                .frame_type = .data,
+                .flags = FLAG_END_STREAM,
+                .stream_id = sid,
+            }).encode();
+            var p: usize = 0;
+            @memcpy(coalesced[p..][0..FRAME_HEADER_LEN], &h1);
+            p += FRAME_HEADER_LEN;
+            @memcpy(coalesced[p..][0..hdr_block.len], hdr_block);
+            p += hdr_block.len;
+            @memcpy(coalesced[p..][0..FRAME_HEADER_LEN], &h2);
+            p += FRAME_HEADER_LEN;
+            @memcpy(coalesced[p..][0..grpc_req.len], grpc_req);
+            try writeAllStream(&self.stream, io, coalesced);
+        } else {
+            try writeFrame(&self.stream, io, .{
+                .length = @intCast(hdr_block.len),
+                .frame_type = .headers,
+                .flags = FLAG_END_HEADERS,
+                .stream_id = sid,
+            }, hdr_block);
+            try self.sendDataChunked(io, sid, grpc_req, true);
+        }
 
         // 3. Read frames until END_STREAM on `sid`, servicing control frames
         //    (SETTINGS, PING, WINDOW_UPDATE) seamlessly inline.
@@ -678,9 +708,12 @@ pub const H2ClientConn = struct {
                     if (frame.header.stream_id != sid) continue;
                     const chunk = stripDataPadding(frame.header.flags, frame.payload) catch return error.ProtocolError;
                     try data_buf.appendSlice(gpa, chunk);
-                    if (frame.payload.len > 0) {
+                    self.rx_window_consumed +|= @intCast(frame.payload.len);
+                    // Batch connection WINDOW_UPDATE every 1 MiB (out of 4 MiB window) instead of per-frame!
+                    if (self.rx_window_consumed >= 1024 * 1024) {
                         var wu: [4]u8 = undefined;
-                        std.mem.writeInt(u32, &wu, @intCast(frame.payload.len), .big);
+                        std.mem.writeInt(u32, &wu, self.rx_window_consumed, .big);
+                        self.rx_window_consumed = 0;
                         try writeFrame(&self.stream, io, .{
                             .length = 4,
                             .frame_type = .window_update,

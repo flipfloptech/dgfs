@@ -19,6 +19,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const backend_mod = @import("backend.zig");
 const errors = @import("../core/errors.zig");
+const harden = @import("../core/harden.zig");
 const clock = @import("../core/clock.zig");
 const fuzzkit = @import("../core/fuzzkit.zig");
 
@@ -511,6 +512,7 @@ pub const S3Backend = struct {
         const addr = Io.net.IpAddress.resolve(io, self.host, self.port) catch return error.HostUnreachable;
         const stream = addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return error.ConnectionRefused;
         defer stream.close(io);
+        harden.setTcpNoDelay(stream.socket.handle);
 
         var payload_hash: [32]u8 = undefined;
         Sha256.hash(body, &payload_hash, .{});
