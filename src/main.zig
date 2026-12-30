@@ -74,6 +74,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, verb, "init")) break :blk cmdInit(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "rbac")) break :blk cmdRbac(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "backend")) break :blk cmdBackend(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "quota")) break :blk cmdQuota(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "fsck")) break :blk cmdFsck(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, init.environ_map, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "materialize")) break :blk cmdMaterialize(gpa, io, init.environ_map, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
@@ -346,6 +348,56 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         return;
     }
 
+    if (std.mem.eql(u8, sub, "scan")) {
+        const pk_hex = getFlag(rest, "--cluster-pubkey") orelse return error.InvalidArgument;
+        const root_pk = try hexDecode32(pk_hex);
+        const principal_id: u64 = if (getFlag(rest, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+        const filter_be: ?u32 = if (getFlag(rest, "--backend")) |s| try std.fmt.parseInt(u32, s, 10) else null;
+
+        const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+        const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+        defer bes.deinit(gpa);
+
+        var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, pol);
+        defer fs.deinit();
+        for (bes.items) |cfg| {
+            const driver: gfs.backend.Backend = switch (cfg.kind) {
+                .mounted => blk: {
+                    const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
+                        cfg.deinit(gpa);
+                        continue;
+                    };
+                    break :blk mb.backend();
+                },
+                .s3 => blk: {
+                    const creds = if (cfg.cred_ref.len > 0)
+                        try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                    else
+                        try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
+                    break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
+                },
+                else => {
+                    cfg.deinit(gpa);
+                    continue;
+                },
+            };
+            try fs.attachBackend(cfg, driver);
+        }
+
+        const rec = gfs.data.Reconciler.init(gpa, fs);
+        const rep = try rec.scanAll(io, filter_be);
+        try stdout.print("Reconciled ingested={d} updated={d} deleted={d} conflicts(gfs={d} external={d} quarantined={d})\n", .{
+            rep.ingested,
+            rep.updated,
+            rep.deleted,
+            rep.conflicts_gfs_wins,
+            rep.conflicts_external_wins,
+            rep.conflicts_quarantined,
+        });
+        return;
+    }
+
     const key_path = getFlag(rest, "--admin-key") orelse return error.InvalidArgument;
     const signer_kp = try loadKeypair0600(key_path);
     const signer_id: u64 = if (getFlag(rest, "--signer-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
@@ -596,6 +648,7 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
             .profile = build_options.profile,
             .member_id = member_id,
             .principal_id = principal_id,
+            .coherence = coherence_node,
         });
         webui_srv = srv;
         if (webui_token_file == null) {
@@ -693,6 +746,137 @@ fn cmdMaterialize(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
     });
 }
 
+fn cmdQuota(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("Usage: dgfs quota <set|list|recount> --pd <ip:port> ...\n");
+        return error.InvalidArgument;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    const pd = getFlag(rest, "--pd") orelse return error.InvalidArgument;
+    const ns_id: u32 = if (getFlag(rest, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const qm = gfs.fs.QuotaManager.init(gpa, tikv.metaStore(), ns_id);
+
+    if (std.mem.eql(u8, sub, "list")) {
+        var list = try qm.listQuotas(io, gpa);
+        defer list.deinit(gpa);
+        try stdout.print("Distributed Quotas ({d}):\n", .{list.items.len});
+        for (list.items) |q| {
+            try stdout.print("  type={s:<8} id={d:<6} bytes={d}/{d} inodes={d}/{d}\n", .{
+                @tagName(q.quota_type),
+                q.id,
+                q.bytes_used,
+                q.bytes_hard,
+                q.inodes_used,
+                q.inodes_hard,
+            });
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "recount")) {
+        const updated = try qm.recount(io);
+        try stdout.print("Quota recount complete (reconciled={d})\n", .{updated});
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "set")) {
+        const key_path = getFlag(rest, "--admin-key") orelse return error.InvalidArgument;
+        const signer_kp = try loadKeypair0600(key_path);
+        const signer_id: u64 = if (getFlag(rest, "--signer-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+        const root_pk = if (getFlag(rest, "--cluster-pubkey")) |h| try hexDecode32(h) else signer_kp.public_key.toBytes();
+
+        const qt = gfs.fs.quota.QuotaType.parseName(getFlag(rest, "--type") orelse return error.InvalidArgument) orelse return error.InvalidArgument;
+        const id = try std.fmt.parseInt(u32, getFlag(rest, "--id") orelse return error.InvalidArgument, 10);
+        const bytes_hard: u64 = if (getFlag(rest, "--bytes-hard")) |s| try std.fmt.parseInt(u64, s, 10) else 0;
+        const bytes_soft: u64 = if (getFlag(rest, "--bytes-soft")) |s| try std.fmt.parseInt(u64, s, 10) else 0;
+        const inodes_hard: u64 = if (getFlag(rest, "--inodes-hard")) |s| try std.fmt.parseInt(u64, s, 10) else 0;
+        const inodes_soft: u64 = if (getFlag(rest, "--inodes-soft")) |s| try std.fmt.parseInt(u64, s, 10) else 0;
+
+        const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+        var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        defer pol.deinit(gpa);
+
+        const rec = try qm.setLimit(io, &pol, signer_kp, signer_id, qt, id, bytes_hard, bytes_soft, inodes_hard, inodes_soft, nowNs());
+        try stdout.print("Set {s} quota id={d} bytes_hard={d} inodes_hard={d} (used={d} B, {d} inodes)\n", .{
+            @tagName(rec.quota_type),
+            rec.id,
+            rec.bytes_hard,
+            rec.inodes_hard,
+            rec.bytes_used,
+            rec.inodes_used,
+        });
+        return;
+    }
+
+    return error.InvalidArgument;
+}
+
+fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs fsck --pd <ip:port> --cluster-pubkey <hex> [--repair]\n");
+        return error.InvalidArgument;
+    };
+    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
+    const root_pk = try hexDecode32(pk_hex);
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    const repair = hasFlag(args, "--repair");
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+    const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+    defer bes.deinit(gpa);
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, gfs.core.rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    for (bes.items) |cfg| {
+        const driver: gfs.backend.Backend = switch (cfg.kind) {
+            .mounted => blk: {
+                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
+                    cfg.deinit(gpa);
+                    continue;
+                };
+                break :blk mb.backend();
+            },
+            .s3 => blk: {
+                const creds = if (cfg.cred_ref.len > 0)
+                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                else
+                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
+                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
+            },
+            else => {
+                cfg.deinit(gpa);
+                continue;
+            },
+        };
+        try fs.attachBackend(cfg, driver);
+    }
+
+    const checker = gfs.fs.Fsck.init(gpa, fs);
+    const rep = try checker.run(io, repair);
+    try stdout.print("fsck clean={} inodes={d} dentries={d} bindings={d} quotas={d} issues(dangling={d} nlink={d} orphan={d} binding={d} mat_q={d} quota={d}) repairs={d}\n", .{
+        rep.isClean(),
+        rep.inodes_checked,
+        rep.dentries_checked,
+        rep.bindings_checked,
+        rep.quotas_checked,
+        rep.dangling_dentries,
+        rep.nlink_mismatches,
+        rep.orphan_anomalies,
+        rep.binding_anomalies,
+        rep.materialize_q_anomalies,
+        rep.quota_mismatches,
+        rep.repairs_applied,
+    });
+    if (!rep.isClean() and rep.repairs_applied == 0) return error.Corrupt;
+}
+
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS + S3/RustFS)
@@ -701,7 +885,9 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs keygen  --out <0600-keyfile>
         \\  dgfs init    --pd <ip:port> --admin-key <keyfile> [--ns <id>]
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
-        \\  dgfs backend <add|remove|list>   --pd <ip:port> ...
+        \\  dgfs backend <add|remove|list|scan> --pd <ip:port> ...
+        \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
+        \\  dgfs fsck    --pd <ip:port> --cluster-pubkey <hex> [--repair]
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
         \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>]
         \\               [--webui | -o webui,webui_bind=...,webui_ro,webui_token_file=...] [--ro] <mountpoint>

@@ -288,7 +288,9 @@
                 <h2>Federated Storage Backends</h2>
                 <p class="muted">Signed TiKV control-plane registry verified via Ed25519</p>
               </div>
+              <button class="btn btn-subtle" id="btn-scan-backends">Scan External Drift</button>
             </div>
+            <div class="metric-row-4" id="ext-metrics-grid"></div>
             <div id="backends-cards" class="backend-cards"></div>
           </div>
         </section>
@@ -342,6 +344,21 @@
               </div>
               <div class="kv-grid" id="webui-sec-grid"></div>
             </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Distributed Quotas &amp; Online fsck</h2>
+                <p class="muted">User / Group / Project hard limits (EDQUOT) &amp; 7-invariant cluster integrity check</p>
+              </div>
+              <button class="btn btn-primary" id="btn-run-fsck">Run Online fsck</button>
+            </div>
+            <div id="fsck-result" class="muted small mono"></div>
+            <table class="data-table">
+              <thead><tr><th>Type</th><th>ID</th><th class="num">Bytes Used / Hard</th><th class="num">Inodes Used / Hard</th></tr></thead>
+              <tbody id="quotas-tbody"></tbody>
+            </table>
           </div>
 
           <div class="panel">

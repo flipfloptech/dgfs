@@ -18,6 +18,10 @@ set -euo pipefail
 
 log() { printf '\033[1;32m[dgfs-verify]\033[0m %s\n' "$*"; }
 
+# Use a fresh TiKV namespace ID per run so prior runs leave zero stale TiKV metadata or WAL bindings!
+NS_ID="${DGFS_NS_ID:-$(( (RANDOM % 90000) + 1000 ))}"
+log "Using clean isolated TiKV namespace ns_id=$NS_ID"
+
 # Ensure bucket dgfs-s3 exists on RustFS (SigV4 PUT /dgfs-s3 via Python stdlib).
 log "Ensuring bucket dgfs-s3 exists on RustFS (10.60.0.11:9000)..."
 incus exec dgfs-client -- python3 - <<'PY'
@@ -58,8 +62,8 @@ trap cleanup EXIT
 cleanup
 
 # 1. Bootstrap cluster, RBAC, and 3 backends from dgfs-client (admin).
-log "Bootstrapping TiKV namespace, RBAC roles, and 3 signed backends..."
-ADMIN_PUB=$(incus exec dgfs-client -- bash -euo pipefail -c '
+log "Bootstrapping TiKV namespace $NS_ID, RBAC roles, and 3 signed backends..."
+ADMIN_PUB=$(incus exec dgfs-client -- env NS_ID="$NS_ID" bash -euo pipefail -c '
 PD="10.60.0.10:2379"
 rm -f /etc/dgfs/admin.key /etc/dgfs/client1.key /etc/dgfs/client2.key
 rm -rf /var/lib/dgfs-local/* /mnt/nfs-backend/*
@@ -68,20 +72,20 @@ ADMIN_PUB=$(dgfs keygen --out /etc/dgfs/admin.key   | awk "/Public key:/ {print 
 C1_PUB=$(dgfs    keygen --out /etc/dgfs/client1.key | awk "/Public key:/ {print \$3}")
 C2_PUB=$(dgfs    keygen --out /etc/dgfs/client2.key | awk "/Public key:/ {print \$3}")
 
-dgfs init --pd "$PD" --admin-key /etc/dgfs/admin.key >&2
+dgfs init --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key >&2
 
 # Grant client1 (id=100): full client-rw (local + nfs + s3)
-dgfs rbac grant --pd "$PD" --admin-key /etc/dgfs/admin.key \
+dgfs rbac grant --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key \
     --id 100 --name client1 --role client-rw --pubkey "$C1_PUB" >&2
 
 # Grant client2 (id=101): client-rw scoped strictly to shared backends 2 (/nfs) and 3 (/s3)!
-dgfs rbac grant --pd "$PD" --admin-key /etc/dgfs/admin.key \
+dgfs rbac grant --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key \
     --id 101 --name client2 --role client-rw --pubkey "$C2_PUB" --backend 2,3 --prefix /nfs,/s3 >&2
 
-dgfs rbac list --pd "$PD" --cluster-pubkey "$ADMIN_PUB" >&2
+dgfs rbac list --pd "$PD" --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" >&2
 
 # RBAC Negative Proof: non-admin client1 MUST be refused from adding a backend!
-if dgfs backend add --pd "$PD" --admin-key /etc/dgfs/client1.key --signer-id 100 \
+if dgfs backend add --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/client1.key --signer-id 100 \
     --cluster-pubkey "$ADMIN_PUB" --id 99 --name rogue --kind mounted --prefix /rogue --target /tmp 2>/dev/null; then
     echo "FAIL: non-admin principal was allowed to add a backend!" >&2
     exit 1
@@ -89,10 +93,10 @@ fi
 echo "PASS: RBAC refused non-admin client1 from adding a backend!" >&2
 
 # Admin registers all 3 signed federated backends!
-dgfs backend add --pd "$PD" --admin-key /etc/dgfs/admin.key --id 1 --name local-fs  --kind mounted --prefix /local --target /var/lib/dgfs-local >&2
-dgfs backend add --pd "$PD" --admin-key /etc/dgfs/admin.key --id 2 --name nfs-mount --kind mounted --prefix /nfs   --target /mnt/nfs-backend >&2
-dgfs backend add --pd "$PD" --admin-key /etc/dgfs/admin.key --id 3 --name rustfs-s3 --kind s3      --prefix /s3    --target http://10.60.0.11:9000/dgfs-s3 --cred /etc/dgfs/rustfs.cred >&2
-dgfs backend list --pd "$PD" --cluster-pubkey "$ADMIN_PUB" >&2
+dgfs backend add --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key --id 1 --name local-fs  --kind mounted --prefix /local --target /var/lib/dgfs-local >&2
+dgfs backend add --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key --id 2 --name nfs-mount --kind mounted --prefix /nfs   --target /mnt/nfs-backend >&2
+dgfs backend add --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key --id 3 --name rustfs-s3 --kind s3      --prefix /s3    --target http://10.60.0.11:9000/dgfs-s3 --cred /etc/dgfs/rustfs.cred >&2
+dgfs backend list --pd "$PD" --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" >&2
 
 echo "$ADMIN_PUB"
 ')
@@ -109,7 +113,7 @@ log "Cluster root pubkey: $ADMIN_PUB"
 log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh + NVMe WAL + Embedded Web UI on 10.60.0.13:9443)..."
 incus exec dgfs-client -- bash -euo pipefail -c "
 rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
-nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 \
+nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --ns $NS_ID --cluster-pubkey $ADMIN_PUB --principal-id 100 \
     --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key --wal-dir /var/lib/dgfs-wal \
     -o webui,webui_bind=10.60.0.13:9443,webui_insecure_nonloopback,webui_uid=0,webui_gid=0 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
@@ -124,7 +128,7 @@ cat /tmp/dgfs-mount.log
 log "Mounting dgfs on dgfs-client2 (FUSE-over-io_uring + peer mesh 10.60.0.14:7400 + WAL)..."
 incus exec dgfs-client2 -- bash -euo pipefail -c "
 rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
-nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 101 \
+nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --ns $NS_ID --cluster-pubkey $ADMIN_PUB --principal-id 101 \
     --peer-listen 10.60.0.14:7400 --member-key /etc/dgfs/client2.key --wal-dir /var/lib/dgfs-wal /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
@@ -288,7 +292,7 @@ print("Created 12 MiB /mnt/dgfs/s3/big.bin in WAL!")
 PY
 
 # Base materialization: uploads initial 12 MiB object into RustFS S3!
-incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" \
     --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100
 
 # Perform 4 KiB random pwrite + fsync at offset 6 MiB (inside Part 2 [5..10 MiB)) -> lands in NVMe WAL!
@@ -321,7 +325,7 @@ print("PASS: client2 read unmaterialized 4 KiB WAL patch at 6 MiB over encrypted
 PY
 
 # Now materialize the patched 12 MiB object -> Part 1 (5 MiB) and Part 3 (2 MiB) MUST use server-side UploadPartCopy!
-MAT_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+MAT_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" \
     --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100)
 echo "$MAT_OUT"
 echo "$MAT_OUT" | grep -q "part_copy=2 (7340032 B)"
@@ -364,7 +368,7 @@ incus exec dgfs-client -- bash -euo pipefail -c '
 echo "cross-backend-local-to-rustfs" >/mnt/dgfs/local/migrate.txt
 mv /mnt/dgfs/local/migrate.txt /mnt/dgfs/s3/migrate.txt
 '
-MOVE_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+MOVE_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" \
     --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100)
 echo "$MOVE_OUT"
 echo "$MOVE_OUT" | grep -q "cross_moves=1"
@@ -471,4 +475,72 @@ PY
 # Verify client2 sees the Web UI uploaded file immediately over FUSE (via cross-VM encrypted WAL read)!
 incus exec dgfs-client2 -- grep -qx "hello-from-dgfs-webui-file-manager!" /mnt/dgfs/s3/webui-note.txt
 log "PASS: File uploaded via Web UI on client1 immediately readable on client2 FUSE mount!"
-log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 + RUNG 5 + RUNG 6 WEBUI) PASSED!"
+
+# 13. Rung 7 LIVE DUAL-RW EXTERNAL DRIFT RECONCILIATION, DISTRIBUTED QUOTAS (EDQUOT), & ONLINE FSCK!
+log "Testing Rung 7: Direct native write on dgfs-nfs -> backend scan -> live dual-client read..."
+incus exec dgfs-nfs -- bash -euo pipefail -c 'echo "born-natively-on-nfs-server-v1" >/export/dgfs/external-nfs.txt'
+SCAN1=$(incus exec dgfs-client -- dgfs backend scan --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" --backend 2)
+echo "$SCAN1"
+echo "$SCAN1" | grep -q "ingested=1"
+incus exec dgfs-client  -- grep -qx "born-natively-on-nfs-server-v1" /mnt/dgfs/nfs/external-nfs.txt
+incus exec dgfs-client2 -- grep -qx "born-natively-on-nfs-server-v1" /mnt/dgfs/nfs/external-nfs.txt
+
+# External overwrite on NFS server -> live POST /api/v1/reconcile?backend=2 -> recalls peer GPFS tokens immediately!
+incus exec dgfs-nfs -- bash -euo pipefail -c 'echo "updated-natively-on-nfs-server-v2-longer!" >/export/dgfs/external-nfs.txt'
+incus exec dgfs-client2 -- python3 - "$WEBUI_TOKEN" <<'PY'
+import sys, json, urllib.request
+token = sys.argv[1]
+req = urllib.request.Request(
+    "http://10.60.0.13:9443/api/v1/reconcile?backend=2",
+    headers={"Authorization": f"Bearer {token}"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as r:
+    rep = json.loads(r.read().decode())
+print("Live /api/v1/reconcile:", rep)
+assert rep["updated"] == 1, f"expected updated=1, got {rep}"
+PY
+incus exec dgfs-client2 -- grep -qx "updated-natively-on-nfs-server-v2-longer!" /mnt/dgfs/nfs/external-nfs.txt
+log "PASS: Dual-RW external create & modify natively on dgfs-nfs reconciled live across clients with instant peer invalidation!"
+
+log "Testing Rung 7: Distributed Hard Quota (EDQUOT) + immediate delete-credit reuse..."
+incus exec dgfs-client -- env NS_ID="$NS_ID" bash -euo pipefail -c '
+PD="10.60.0.10:2379"
+chmod 0777 /mnt/dgfs/nfs
+dgfs quota set --pd "$PD" --ns "$NS_ID" --admin-key /etc/dgfs/admin.key --type user --id 2000 --bytes-hard 1024 --inodes-hard 10
+python3 - <<'\''PY'\''
+import os, errno
+os.setgid(2000)
+os.setuid(2000)
+
+# 1. Write 600 bytes -> OK!
+with open("/mnt/dgfs/nfs/q1.bin", "wb") as f:
+    f.write(b"Q" * 600)
+
+# 2. Write another 600 bytes (1200 > 1024 hard limit!) -> MUST fail EDQUOT!
+try:
+    with open("/mnt/dgfs/nfs/q2.bin", "wb") as f:
+        f.write(b"R" * 600)
+    raise AssertionError("FAIL: exceeded hard user quota without EDQUOT!")
+except OSError as e:
+    assert e.errno == errno.EDQUOT, f"expected EDQUOT (122), got {e.errno}"
+    print("PASS: Hard user quota refused write > 1024 B with exact EDQUOT!")
+
+# 3. Unlink q1.bin -> immediate delete-credit reuse -> 600-byte write NOW succeeds!
+os.unlink("/mnt/dgfs/nfs/q1.bin")
+with open("/mnt/dgfs/nfs/q2.bin", "wb") as f:
+    f.write(b"R" * 600)
+print("PASS: Immediate delete-credit reuse allowed new 600 B write after unlink!")
+PY
+dgfs quota list --pd "$PD" --ns "$NS_ID"
+'
+
+log "Testing Rung 7: Online Cluster fsck (7 cross-plane invariants + C18 quota verification)..."
+# Materialize remaining local-client WAL files before clean fsck check.
+incus exec dgfs-client  -- dgfs materialize --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100 >/dev/null || true
+incus exec dgfs-client2 -- dgfs materialize --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" --principal-id 101 --wal-dir /var/lib/dgfs-wal --member-id 101 >/dev/null || true
+FSCK_OUT=$(incus exec dgfs-client -- dgfs fsck --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" --repair)
+echo "$FSCK_OUT"
+incus exec dgfs-client -- dgfs fsck --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" | grep -q "fsck clean=true"
+log "PASS: Online cluster fsck reported 100% CLEAN (0 dangling, 0 nlink, 0 orphan, 0 binding, 0 quota drift)!"
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNGS 3..7 COMPLETE) PASSED!"

@@ -27,6 +27,7 @@ const backend_mod = @import("../backend/backend.zig");
 const wal_mod = @import("../data/wal.zig");
 const overlay = @import("../data/overlay.zig");
 const control = @import("control.zig");
+const quota_mod = @import("quota.zig");
 
 pub const XATTR_PARENT = "system.gfs.parent";
 pub const XATTR_SYMLINK = "system.gfs.symlink";
@@ -485,6 +486,18 @@ pub const PosixFs = struct {
         return tx.get(self.gpa, &bk);
     }
 
+    pub fn insertDentryPublic(self: *const PosixFs, tx: *store_mod.Tx, parent_ino: u64, name: []const u8, child_ino: u64, file_type: u8) errors.Error!void {
+        return self.insertDentry(tx, parent_ino, name, child_ino, file_type);
+    }
+
+    pub fn mintExternalIno(self: *PosixFs, parent_ino: u64, parent_depth: u8) u64 {
+        return self.mintChildIno(parent_ino, parent_depth, false);
+    }
+
+    fn quotaMgr(self: *const PosixFs) quota_mod.QuotaManager {
+        return quota_mod.QuotaManager.init(self.gpa, self.store, self.ns_id);
+    }
+
     fn mintChildIno(self: *PosixFs, parent_ino: u64, parent_depth: u8, is_dir: bool) u64 {
         const local = self.next_local_ino.fetchAdd(1, .monotonic);
         // Directories at depth <= 3 spread across slots to avoid single-Region hotspots;
@@ -609,11 +622,14 @@ pub const PosixFs = struct {
         }
 
         const inherited_proj = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) parent.projid else 0;
+        const eff_gid = if ((parent.mode & linux.S.ISGID) != 0) parent.gid else ctx.gid;
+        try self.quotaMgr().checkAndChargeInTx(&tx, ctx.uid, eff_gid, inherited_proj, ctx.uid, 0, 1);
+
         const child_rec: keyspace.InodeRecord = .{
             .dir_depth = parent.dir_depth +| 1,
             .mode = eff_mode,
             .uid = ctx.uid,
-            .gid = if ((parent.mode & linux.S.ISGID) != 0) parent.gid else ctx.gid,
+            .gid = eff_gid,
             .nlink = 1,
             .flags = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) keyspace.INODE_FLAG_PROJINHERIT else 0,
             .projid = inherited_proj,
@@ -668,14 +684,18 @@ pub const PosixFs = struct {
         }
 
         const dir_mode = linux.S.IFDIR | (mode & 0o7777) | (parent.mode & linux.S.ISGID);
+        const eff_gid = if ((parent.mode & linux.S.ISGID) != 0) parent.gid else ctx.gid;
+        const eff_proj = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) parent.projid else 0;
+        try self.quotaMgr().checkAndChargeInTx(&tx, ctx.uid, eff_gid, eff_proj, ctx.uid, 0, 1);
+
         const dir_rec: keyspace.InodeRecord = .{
             .dir_depth = parent.dir_depth +| 1,
             .mode = dir_mode,
             .uid = ctx.uid,
-            .gid = if ((parent.mode & linux.S.ISGID) != 0) parent.gid else ctx.gid,
+            .gid = eff_gid,
             .nlink = 2,
             .flags = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) keyspace.INODE_FLAG_PROJINHERIT else 0,
-            .projid = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) parent.projid else 0,
+            .projid = eff_proj,
             .backend_id = be_id,
             .atime_ns = now,
             .mtime_ns = now,
@@ -839,6 +859,7 @@ pub const PosixFs = struct {
                 try tx.delete(&qk);
                 const ik = keyspace.inodeKey(self.ns_id, dent.child_ino);
                 try tx.delete(&ik);
+                try self.quotaMgr().checkAndChargeInTx(&tx, child.uid, child.gid, child.projid, 0, -@as(i64, @intCast(child.size)), -1);
             }
         }
         _ = try tx.commit();
@@ -882,6 +903,7 @@ pub const PosixFs = struct {
         try tx.delete(&dent.key);
         const ik = keyspace.inodeKey(self.ns_id, dent.child_ino);
         try tx.delete(&ik);
+        try self.quotaMgr().checkAndChargeInTx(&tx, child.uid, child.gid, child.projid, 0, 0, -1);
         parent.nlink -|= 1;
         parent.dir_epoch += 1;
         parent.mtime_ns = now;
@@ -1158,6 +1180,8 @@ pub const PosixFs = struct {
         }
         if ((req.valid & FATTR_SIZE) != 0) {
             if ((rec.mode & linux.S.IFMT) == linux.S.IFDIR) return error.IsDir;
+            const delta_bytes: i64 = @as(i64, @intCast(req.size)) - @as(i64, @intCast(rec.size));
+            try self.quotaMgr().checkAndChargeInTx(&tx, rec.uid, rec.gid, rec.projid, rec.uid, delta_bytes, 0);
             if (try self.loadBindingRaw(&tx, ino)) |raw_b| {
                 defer self.gpa.free(raw_b);
                 var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
@@ -1172,6 +1196,9 @@ pub const PosixFs = struct {
                         try tx.put(&qk, &.{1});
                     } else {
                         try be.driver.truncateNative(io, b.physical_key, req.size);
+                        b.backend_size = req.size;
+                        b.backend_mtime_ns = now;
+                        try self.saveBindingInTx(&tx, ino, b);
                     }
                 }
             }
@@ -1326,6 +1353,12 @@ pub const PosixFs = struct {
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, b.backend_id);
         const be = self.findBackendById(b.backend_id) orelse return error.BackendTemporarilyUnavailable;
 
+        const target_end = offset + src.len;
+        if (target_end > rec.size) {
+            // Check hard quota BEFORE mutating WAL or native backend (zero hard overage!).
+            try self.quotaMgr().checkAndChargeInTx(&tx, rec.uid, rec.gid, rec.projid, rec.uid, @intCast(target_end - rec.size), 0);
+        }
+
         const written: usize = if (!be.driver.capabilities().supports_random_write and self.wal != null) blk: {
             // Sub-millisecond NVMe O_DIRECT WAL commit + TiKV Extent Overlay!
             const wref = try self.wal.?.appendWrite(io, ino, offset, src, b.materialization_gen);
@@ -1343,7 +1376,13 @@ pub const PosixFs = struct {
             const qk = keyspace.materializeQueueKey(self.ns_id, ino);
             try tx.put(&qk, &.{1});
             break :blk src.len;
-        } else try be.driver.writeRange(io, b.physical_key, offset, src);
+        } else blk: {
+            const w = try be.driver.writeRange(io, b.physical_key, offset, src);
+            b.backend_size = @max(b.backend_size, offset + w);
+            b.backend_mtime_ns = now;
+            try self.saveBindingInTx(&tx, ino, b);
+            break :blk w;
+        };
 
         const new_end = offset + written;
         if (new_end > rec.size) {

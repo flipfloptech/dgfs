@@ -437,6 +437,15 @@ pub const CoherenceNode = struct {
         self.inval_mu.unlock(self.io);
     }
 
+    /// Push a local FUSE kernel cache invalidation for `ino` (used on external-drift reconciliation).
+    pub fn invalidateLocal(self: *CoherenceNode, ino: u64) void {
+        self.inval_mu.lockUncancelable(self.io);
+        const ctx = self.inval_ctx;
+        const cb = self.inval_fn;
+        self.inval_mu.unlock(self.io);
+        if (cb) |f| f(ctx.?, ino, true, .whole_file);
+    }
+
     pub fn setWalReadCallback(self: *CoherenceNode, ctx: *anyopaque, cb: WalReadFn) void {
         self.wal_mu.lockUncancelable(self.io);
         self.wal_ctx = ctx;

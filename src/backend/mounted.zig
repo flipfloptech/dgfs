@@ -204,13 +204,16 @@ pub const MountedBackend = struct {
         const self = of(ptr);
         var stx: linux.Statx = std.mem.zeroes(linux.Statx);
         const mask = linux.STATX.BASIC_STATS;
+        // Bypass kernel NFS/CIFS `acregmin` attribute cache on remote mounts so dual-RW
+        // external modifications are detected immediately without waiting 3s!
+        const sync_flag: u32 = if (self.caps.is_remote) 0x2000 else 0; // AT_STATX_FORCE_SYNC
         var rc: usize = undefined;
         if (rel_path.len == 0) {
-            rc = linux.statx(self.root_fd, "", linux.AT.EMPTY_PATH, mask, &stx);
+            rc = linux.statx(self.root_fd, "", linux.AT.EMPTY_PATH | sync_flag, mask, &stx);
         } else {
             var buf: [linux.PATH_MAX]u8 = undefined;
             const pz = try toPathZ(rel_path, &buf);
-            rc = linux.statx(self.root_fd, pz.ptr, linux.AT.SYMLINK_NOFOLLOW, mask, &stx);
+            rc = linux.statx(self.root_fd, pz.ptr, linux.AT.SYMLINK_NOFOLLOW | sync_flag, mask, &stx);
         }
         if (linux.errno(rc) != .SUCCESS) return errors.fromErrno(linux.errno(rc));
 

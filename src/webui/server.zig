@@ -32,7 +32,10 @@ const locks_mod = @import("../coherence/locks.zig");
 const peer_mod = @import("../coherence/peer.zig");
 const wal_mod = @import("../data/wal.zig");
 const materializer_mod = @import("../data/materializer.zig");
+const reconcile_mod = @import("../data/reconcile.zig");
 const posix_fs = @import("../fs/posix.zig");
+const quota_mod = @import("../fs/quota.zig");
+const fsck_mod = @import("../fs/fsck.zig");
 const fuse_session = @import("../fuse/session.zig");
 
 const http = @import("http.zig");
@@ -64,6 +67,7 @@ pub const ServerConfig = struct {
     profile: []const u8 = "ReleaseSafe",
     member_id: u64 = 0,
     principal_id: u64 = 0,
+    coherence: ?*peer_mod.CoherenceNode = null,
 };
 
 pub const WebServer = struct {
@@ -338,6 +342,12 @@ pub const WebServer = struct {
             self.handleEventsSse(stream);
         } else if (std.mem.eql(u8, req.path, "/api/v1/rbac") and req.method == .GET) {
             self.handleRbac(stream);
+        } else if (std.mem.eql(u8, req.path, "/api/v1/quotas") and req.method == .GET) {
+            self.handleQuotas(stream);
+        } else if (std.mem.eql(u8, req.path, "/api/v1/reconcile") and req.method == .POST) {
+            self.handleReconcile(stream, req, session);
+        } else if (std.mem.eql(u8, req.path, "/api/v1/fsck") and req.method == .POST) {
+            self.handleFsck(stream, req, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/materialize") and req.method == .POST) {
             self.handleMaterializeAll(stream, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/fs/list") and req.method == .GET) {
@@ -525,6 +535,21 @@ pub const WebServer = struct {
             materializer_mod.stats.materializer_cross_moves.load(),
         }) catch return error.OutOfMemory;
 
+        w.print("\"external\":{{\"ingested\":{d},\"invalidated\":{d},\"deleted\":{d},\"conflicts_gfs_wins\":{d},\"conflicts_external_wins\":{d},\"conflicts_quarantined\":{d}}},", .{
+            reconcile_mod.stats.external_ingested.load(),
+            reconcile_mod.stats.external_invalidated.load(),
+            reconcile_mod.stats.external_deleted.load(),
+            reconcile_mod.stats.external_conflicts_gfs_wins.load(),
+            reconcile_mod.stats.external_conflicts_external_wins.load(),
+            reconcile_mod.stats.external_conflicts_quarantined.load(),
+        }) catch return error.OutOfMemory;
+
+        w.print("\"quota\":{{\"checks\":{d},\"denials\":{d},\"recounts\":{d}}},", .{
+            quota_mod.stats.quota_checks.load(),
+            quota_mod.stats.quota_denials.load(),
+            quota_mod.stats.quota_recounts.load(),
+        }) catch return error.OutOfMemory;
+
         w.print("\"tripwires\":{{\"total\":{d},\"wire_auth_tamper\":{d},\"security_unauthorized_control_record\":{d},\"tikv_unsorted_pessimistic_locks\":{d}}},", .{
             tw_total,
             tw_wire,
@@ -638,6 +663,108 @@ pub const WebServer = struct {
         }
         w.writeAll("]}") catch return;
         http.sendJson(stream, self.io, "200 OK", "", out.written());
+    }
+
+    fn handleQuotas(self: *WebServer, stream: *const Io.net.Stream) void {
+        const qm = quota_mod.QuotaManager.init(self.gpa, self.fs.store, self.fs.ns_id);
+        var list = qm.listQuotas(self.io, self.gpa) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        defer list.deinit(self.gpa);
+
+        var out: Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        const w = &out.writer;
+        w.writeAll("{\"quotas\":[") catch return;
+        for (list.items, 0..) |q, i| {
+            if (i != 0) w.writeByte(',') catch return;
+            w.writeAll("{\"type\":") catch return;
+            http.writeJsonString(w, @tagName(q.quota_type)) catch return;
+            w.print(",\"id\":{d},\"bytes_used\":{d},\"bytes_soft\":{d},\"bytes_hard\":{d},\"inodes_used\":{d},\"inodes_soft\":{d},\"inodes_hard\":{d}}}", .{
+                q.id,
+                q.bytes_used,
+                q.bytes_soft,
+                q.bytes_hard,
+                q.inodes_used,
+                q.inodes_soft,
+                q.inodes_hard,
+            }) catch return;
+        }
+        w.writeAll("]}") catch return;
+        http.sendJson(stream, self.io, "200 OK", "", out.written());
+    }
+
+    fn reconcileInvalBridge(ctx: *anyopaque, ino: u64) void {
+        const srv: *WebServer = @ptrCast(@alignCast(ctx));
+        if (srv.cfg.coherence) |c| {
+            // Recall every peer's shared metadata/data tokens so remote + local kernel caches invalidate immediately!
+            c.acquireToken(srv.io, ino, .mx, .whole_file) catch {};
+            c.acquireToken(srv.io, ino, .dw, .whole_file) catch {};
+            c.invalidateLocal(ino);
+        }
+    }
+
+    fn handleReconcile(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+        if (!session.is_admin) {
+            http.sendJsonError(stream, self.io, self.gpa, "403 Forbidden", "admin role required to scan backends");
+            return;
+        }
+        const be_str = http.queryParamAlloc(self.gpa, req.query, "backend") catch null;
+        defer if (be_str) |s| self.gpa.free(s);
+        const filter_be: ?u32 = if (be_str) |s| (std.fmt.parseInt(u32, s, 10) catch null) else null;
+
+        var rec = reconcile_mod.Reconciler.init(self.gpa, self.fs);
+        if (self.cfg.coherence != null) {
+            rec.inval_ctx = self;
+            rec.inval_fn = reconcileInvalBridge;
+        }
+        const rep = rec.scanAll(self.io, filter_be) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        var buf: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"ingested\":{d},\"updated\":{d},\"deleted\":{d},\"conflicts_gfs_wins\":{d},\"conflicts_external_wins\":{d},\"conflicts_quarantined\":{d}}}", .{
+            rep.ingested,
+            rep.updated,
+            rep.deleted,
+            rep.conflicts_gfs_wins,
+            rep.conflicts_external_wins,
+            rep.conflicts_quarantined,
+        }) catch return;
+        http.sendJson(stream, self.io, "200 OK", "", body);
+    }
+
+    fn handleFsck(self: *WebServer, stream: *const Io.net.Stream, req: http.RequestHead, session: auth_mod.Session) void {
+        if (!session.is_admin) {
+            http.sendJsonError(stream, self.io, self.gpa, "403 Forbidden", "admin role required to run online fsck");
+            return;
+        }
+        const rep_str = http.queryParamAlloc(self.gpa, req.query, "repair") catch null;
+        defer if (rep_str) |s| self.gpa.free(s);
+        const repair = if (rep_str) |s| std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") else false;
+
+        const checker = fsck_mod.Fsck.init(self.gpa, self.fs);
+        const rep = checker.run(self.io, repair) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        var buf: [384]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"clean\":{},\"inodes_checked\":{d},\"dentries_checked\":{d},\"bindings_checked\":{d},\"quotas_checked\":{d},\"dangling_dentries\":{d},\"nlink_mismatches\":{d},\"orphan_anomalies\":{d},\"binding_anomalies\":{d},\"materialize_q_anomalies\":{d},\"quota_mismatches\":{d},\"repairs_applied\":{d}}}", .{
+            rep.isClean(),
+            rep.inodes_checked,
+            rep.dentries_checked,
+            rep.bindings_checked,
+            rep.quotas_checked,
+            rep.dangling_dentries,
+            rep.nlink_mismatches,
+            rep.orphan_anomalies,
+            rep.binding_anomalies,
+            rep.materialize_q_anomalies,
+            rep.quota_mismatches,
+            rep.repairs_applied,
+        }) catch return;
+        http.sendJson(stream, self.io, "200 OK", "", body);
     }
 
     fn handleMaterializeAll(self: *WebServer, stream: *const Io.net.Stream, session: auth_mod.Session) void {

@@ -110,6 +110,7 @@ pub const SlotLeaseKeyBuf = [8]u8;
 pub const BackendKeyBuf = [10]u8;
 pub const RbacPolicyKeyBuf = [6]u8;
 pub const MemberKeyBuf = [14]u8;
+pub const QuotaKeyBuf = [11]u8;
 pub const OrphanKeyBuf = [14]u8;
 pub const MaterializeKeyBuf = [14]u8;
 pub const RevPathKeyBuf = [18]u8;
@@ -222,6 +223,14 @@ pub fn memberKey(ns_id: u32, member_id: u64) MemberKeyBuf {
     var buf: MemberKeyBuf = undefined;
     writeControlHeader(&buf, ns_id, .member);
     std.mem.writeInt(u64, buf[6..14], member_id, .big);
+    return buf;
+}
+
+pub fn quotaKey(ns_id: u32, quota_type: u8, id: u32) QuotaKeyBuf {
+    var buf: QuotaKeyBuf = undefined;
+    writeControlHeader(&buf, ns_id, .quota);
+    buf[6] = quota_type;
+    std.mem.writeInt(u32, buf[7..11], id, .big);
     return buf;
 }
 

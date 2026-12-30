@@ -386,6 +386,16 @@
       ["Materialized Inodes", fmtInt(s.materializer.inodes_done)],
       ["Cross-Backend Moves", fmtInt(s.materializer.cross_moves)],
     ].map(([k, v]) => `<div class="kv-item"><div class="kv-k">${k}</div><div class="kv-v mono">${v}</div></div>`).join("");
+
+    if (s.external) {
+      const conflicts = (s.external.conflicts_gfs_wins || 0) + (s.external.conflicts_external_wins || 0) + (s.external.conflicts_quarantined || 0);
+      $("ext-metrics-grid").innerHTML = [
+        ["External Ingested", fmtInt(s.external.ingested)],
+        ["External Invalidated", fmtInt(s.external.invalidated)],
+        ["External Deleted", fmtInt(s.external.deleted)],
+        ["Dual-Write Conflicts", fmtInt(conflicts)],
+      ].map(([k, v]) => `<div class="kv-item"><div class="kv-k">${k}</div><div class="kv-v mono">${v}</div></div>`).join("");
+    }
   }
 
   function renderCoherence(s) {
@@ -898,13 +908,45 @@
     security: "Ed25519 RBAC & Knob Registry",
   };
 
+  async function loadQuotas() {
+    try {
+      const q = await api("/api/v1/quotas");
+      $("quotas-tbody").innerHTML = (q.quotas || []).map((x) => `<tr>
+        <td><span class="badge badge-cyan">${escHtml(x.type)}</span></td>
+        <td class="mono">${x.id}</td>
+        <td class="num mono">${fmtBytes(x.bytes_used)} / ${x.bytes_hard ? fmtBytes(x.bytes_hard) : "∞"}</td>
+        <td class="num mono">${fmtInt(x.inodes_used)} / ${x.inodes_hard ? fmtInt(x.inodes_hard) : "∞"}</td>
+      </tr>`).join("") || `<tr><td colspan="4" class="muted">No user/group/project quotas configured</td></tr>`;
+    } catch (_) {}
+  }
+
+  async function triggerScanBackends() {
+    try {
+      const r = await api("/api/v1/reconcile", { method: "POST" });
+      toast(`Scan done: ingested=${r.ingested} updated=${r.updated} deleted=${r.deleted} conflicts=${r.conflicts_gfs_wins + r.conflicts_external_wins + r.conflicts_quarantined}`);
+      refreshAllPanes();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function triggerOnlineFsck() {
+    try {
+      const r = await api("/api/v1/fsck", { method: "POST" });
+      $("fsck-result").textContent = `fsck clean=${r.clean} · inodes=${r.inodes_checked} · dentries=${r.dentries_checked} · bindings=${r.bindings_checked} · quotas=${r.quotas_checked} · issues=${r.dangling_dentries + r.nlink_mismatches + r.orphan_anomalies + r.binding_anomalies + r.materialize_q_anomalies + r.quota_mismatches}`;
+      toast(r.clean ? "Online fsck PASSED (0 anomalies)" : "Online fsck detected anomalies!", r.clean ? "ok" : "err");
+      loadQuotas();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  $("btn-scan-backends").onclick = triggerScanBackends;
+  $("btn-run-fsck").onclick = triggerOnlineFsck;
+
   function switchView(v) {
     state.view = v;
     $("view-title").textContent = TITLES[v] || v;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
     document.querySelectorAll(".view").forEach((sec) => sec.classList.toggle("active", sec.id === `view-${v}`));
     if (v === "files") refreshAllPanes();
-    if (v === "security") loadRbac();
+    if (v === "security") { loadRbac(); loadQuotas(); }
     if (v === "overview") drawChart();
   }
 
@@ -945,6 +987,8 @@
       { label: "Go to Ed25519 RBAC & Knob Registry", hint: "View", run: () => switchView("security") },
       { label: "Toggle Dual-Pane Cross-Backend Explorer", hint: "Action", run: () => { switchView("files"); $("btn-dual-pane").click(); } },
       { label: "Materialize All Dirty S3 Overlays Now", hint: "Admin", run: triggerMaterializeAll },
+      { label: "Scan Federated Backends for External Drift", hint: "Admin", run: triggerScanBackends },
+      { label: "Run Online Cluster fsck Integrity Check", hint: "Admin", run: triggerOnlineFsck },
       { label: "Toggle Dark / Light Theme", hint: "UI", run: () => $("btn-theme").click() },
     ];
     if (state.stats && state.stats.backends) {
