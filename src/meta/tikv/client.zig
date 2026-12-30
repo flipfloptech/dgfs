@@ -786,6 +786,7 @@ pub const TiKvStore = struct {
                 .use_async_commit = use_async_commit and !effective_one_pc,
                 .secondaries = if (has_primary and use_async_commit and !effective_one_pc) secondaries else &.{},
                 .try_one_pc = effective_one_pc,
+                .max_commit_ts = tx.start_ts +| (@as(u64, 30_000) << 18),
             }).encode(self.gpa) catch return error.OutOfMemory;
             defer self.gpa.free(req);
 

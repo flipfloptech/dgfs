@@ -9,6 +9,9 @@ pub const io = @import("io/io.zig");
 pub const exec = @import("exec/exec.zig");
 pub const mem = @import("mem/mem.zig");
 pub const meta = @import("meta/meta.zig");
+pub const backend = @import("backend/backend.zig");
+pub const fs = @import("fs/fs.zig");
+pub const fuse = @import("fuse/fuse.zig");
 
 test {
     _ = core;
@@ -18,4 +21,7 @@ test {
     _ = exec;
     _ = mem;
     _ = meta;
+    _ = backend;
+    _ = fs;
+    _ = fuse;
 }

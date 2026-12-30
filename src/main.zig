@@ -2,15 +2,26 @@
 //!
 //! Startup runs the ONE knob validation gate (`core/knobs.zig`) before opening
 //! any socket, device, or mount (charter §1.6: malformed knobs refuse loudly).
+//!
+//! Control-plane commands (`init`, `rbac grant/revoke`, `backend add/remove`)
+//! enforce cryptographic Ed25519 RBAC signatures (`core/rbac.zig`, decision 0003).
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const build_options = @import("build_options");
 const gfs = @import("gfs");
+const Ed25519 = std.crypto.sign.Ed25519;
 
 pub const std_options: std.Options = .{
     .log_level = .info,
 };
+
+var g_stop_signal: std.atomic.Value(bool) = .init(false);
+
+fn handleSignal(_: linux.SIG) callconv(.c) void {
+    g_stop_signal.store(true, .release);
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -34,40 +45,422 @@ pub fn main(init: std.process.Init) !void {
     }
     try stderr.flush();
 
-    if (args.len >= 2) {
-        const verb = args[1];
-        if (std.mem.eql(u8, verb, "--version") or std.mem.eql(u8, verb, "-V") or std.mem.eql(u8, verb, "version")) {
-            try stdout.print("dgfs {s} ({s}, {s} profile, zig {s})\n", .{
-                build_options.train,
-                build_options.git_commit,
-                build_options.profile,
-                builtin.zig_version_string,
-            });
-            try stdout.flush();
-            return;
-        }
-        if (std.mem.eql(u8, verb, "--help") or std.mem.eql(u8, verb, "-h") or std.mem.eql(u8, verb, "help")) {
-            try printUsage(stdout);
-            try stdout.flush();
-            return;
-        }
+    if (args.len < 2) {
+        try printUsage(stdout);
+        try stdout.flush();
+        return;
+    }
+
+    const verb = args[1];
+    if (std.mem.eql(u8, verb, "--version") or std.mem.eql(u8, verb, "-V") or std.mem.eql(u8, verb, "version")) {
+        try stdout.print("dgfs {s} ({s}, {s} profile, zig {s})\n", .{
+            build_options.train,
+            build_options.git_commit,
+            build_options.profile,
+            builtin.zig_version_string,
+        });
+        try stdout.flush();
+        return;
+    }
+    if (std.mem.eql(u8, verb, "--help") or std.mem.eql(u8, verb, "-h") or std.mem.eql(u8, verb, "help")) {
+        try printUsage(stdout);
+        try stdout.flush();
+        return;
+    }
+
+    const rest = args[2..];
+    const cmd_res = blk: {
+        if (std.mem.eql(u8, verb, "keygen")) break :blk cmdKeygen(io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "init")) break :blk cmdInit(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "rbac")) break :blk cmdRbac(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "backend")) break :blk cmdBackend(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
         try printUsage(stderr);
         try stderr.flush();
         std.process.exit(2);
+    };
+
+    cmd_res catch |err| {
+        try stderr.print("Error: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        std.process.exit(1);
+    };
+    try stdout.flush();
+    try stderr.flush();
+}
+
+// ---------------------------------------------------------------------------
+// Key & hex helpers (0600, O_NOFOLLOW, zeroized)
+// ---------------------------------------------------------------------------
+
+fn hexEncode(bytes: []const u8, out: []u8) []const u8 {
+    const alpha = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = alpha[b >> 4];
+        out[i * 2 + 1] = alpha[b & 0x0F];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+fn hexDecode32(hex: []const u8) ![32]u8 {
+    const trimmed = std.mem.trim(u8, hex, " \t\r\n");
+    if (trimmed.len != 64) return error.InvalidArgument;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        out[i] = std.fmt.parseInt(u8, trimmed[i * 2 ..][0..2], 16) catch return error.InvalidArgument;
+    }
+    return out;
+}
+
+fn loadKeypair0600(path: []const u8) !Ed25519.KeyPair {
+    if (path.len == 0 or path.len >= linux.PATH_MAX) return error.InvalidArgument;
+    var pz: [linux.PATH_MAX]u8 = undefined;
+    @memcpy(pz[0..path.len], path);
+    pz[path.len] = 0;
+
+    const rc = linux.openat(linux.AT.FDCWD, @ptrCast(&pz), .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.FileNotFound;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &stx)) == .SUCCESS) {
+        if ((stx.mode & 0o077) != 0) return error.PermissionDenied;
     }
 
-    try printUsage(stdout);
+    var buf: [128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const nrc = linux.read(fd, &buf, buf.len);
+    if (linux.errno(nrc) != .SUCCESS or nrc < 64) return error.MalformedKey;
+    const seed = try hexDecode32(buf[0..nrc]);
+    return Ed25519.KeyPair.generateDeterministic(seed) catch return error.MalformedKey;
+}
+
+fn getFlag(args: []const []const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], name)) return args[i + 1];
+    }
+    return null;
+}
+
+fn hasFlag(args: []const []const u8, name: []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, name)) return true;
+    return false;
+}
+
+fn nowNs() i64 {
+    return @intCast(gfs.core.clock.realtimeCoarseS() * @as(u64, std.time.ns_per_s));
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------
+
+fn cmdKeygen(io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const out_path = getFlag(args, "--out") orelse {
+        try stderr.writeAll("Usage: dgfs keygen --out <keyfile>\n");
+        return error.InvalidArgument;
+    };
+    const kp = Ed25519.KeyPair.generate(io);
+    const seed = kp.secret_key.seed();
+    var seed_hex: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed_hex);
+    _ = hexEncode(&seed, &seed_hex);
+
+    var pz: [linux.PATH_MAX]u8 = undefined;
+    if (out_path.len >= pz.len) return error.InvalidArgument;
+    @memcpy(pz[0..out_path.len], out_path);
+    pz[out_path.len] = 0;
+
+    const rc = linux.openat(linux.AT.FDCWD, @ptrCast(&pz), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return error.PathAlreadyExists;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    const wrc = linux.write(fd, &seed_hex, seed_hex.len);
+    if (linux.errno(wrc) != .SUCCESS) return error.InputOutput;
+    const nl = "\n";
+    _ = linux.write(fd, nl.ptr, 1);
+
+    var pub_hex: [64]u8 = undefined;
+    const pk = kp.public_key.toBytes();
+    _ = hexEncode(&pk, &pub_hex);
+    try stdout.print("Wrote 0600 Ed25519 private key: {s}\nPublic key: {s}\n", .{ out_path, pub_hex });
+}
+
+fn cmdInit(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs init --pd <ip:port> --admin-key <0600-keyfile> [--ns <id>]\n");
+        return error.InvalidArgument;
+    };
+    const key_path = getFlag(args, "--admin-key") orelse return error.InvalidArgument;
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    const root_kp = try loadKeypair0600(key_path);
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_kp.public_key.toBytes());
+    try cp.initCluster(io, root_kp, &.{}, nowNs());
+
+    var pub_hex: [64]u8 = undefined;
+    const pk = root_kp.public_key.toBytes();
+    _ = hexEncode(&pk, &pub_hex);
+    try stdout.print("Initialized dgfs namespace {d} on PD {s}\nCluster root pubkey: {s}\n", .{ ns_id, pd, pub_hex });
+}
+
+fn cmdRbac(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("Usage: dgfs rbac <grant|revoke|list> ...\n");
+        return error.InvalidArgument;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    const pd = getFlag(rest, "--pd") orelse return error.InvalidArgument;
+    const ns_id: u32 = if (getFlag(rest, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const pk_hex = getFlag(rest, "--cluster-pubkey") orelse return error.InvalidArgument;
+        const root_pk = try hexDecode32(pk_hex);
+        const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+        var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        defer pol.deinit(gpa);
+        try stdout.print("RBAC Policy Epoch: {d}  Principals: {d}\n", .{ pol.policy_epoch, pol.principals.len });
+        for (pol.principals) |p| {
+            try stdout.print("  id={d:<6} name={s:<18} perms=0x{x:<4} revoked={}\n", .{ p.id, p.name, p.perms, p.revoked });
+        }
+        return;
+    }
+
+    const key_path = getFlag(rest, "--admin-key") orelse return error.InvalidArgument;
+    const signer_kp = try loadKeypair0600(key_path);
+    const signer_id: u64 = if (getFlag(rest, "--signer-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    const root_pk = if (getFlag(rest, "--cluster-pubkey")) |h| try hexDecode32(h) else signer_kp.public_key.toBytes();
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+
+    var cur = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    defer cur.deinit(gpa);
+
+    var next_list: std.ArrayList(gfs.core.rbac.Principal) = .empty;
+    defer next_list.deinit(gpa);
+
+    if (std.mem.eql(u8, sub, "grant")) {
+        const id_s = getFlag(rest, "--id") orelse return error.InvalidArgument;
+        const pid = try std.fmt.parseInt(u64, id_s, 10);
+        const pname = getFlag(rest, "--name") orelse return error.InvalidArgument;
+        const role_s = getFlag(rest, "--role") orelse return error.InvalidArgument;
+        const perms = gfs.core.rbac.parseRoleName(role_s) orelse return error.InvalidArgument;
+        const pk_hex = getFlag(rest, "--pubkey") orelse return error.InvalidArgument;
+        const pk = try hexDecode32(pk_hex);
+
+        var pfx_buf: [1][]const u8 = undefined;
+        const prefixes: []const []const u8 = if (getFlag(rest, "--prefix")) |p| blk: {
+            pfx_buf[0] = p;
+            break :blk &pfx_buf;
+        } else &.{};
+        var be_buf: [1]u32 = undefined;
+        const backends: []const u32 = if (getFlag(rest, "--backend")) |bs| blk: {
+            be_buf[0] = try std.fmt.parseInt(u32, bs, 10);
+            break :blk &be_buf;
+        } else &.{};
+
+        for (cur.principals) |op| {
+            if (op.id != pid) try next_list.append(gpa, op.view());
+        }
+        try next_list.append(gpa, .{
+            .id = pid,
+            .name = pname,
+            .pubkey = pk,
+            .perms = perms,
+            .allowed_backends = backends,
+            .allowed_prefixes = prefixes,
+        });
+        const ep = try cp.publishPolicy(io, signer_kp, signer_id, next_list.items, nowNs());
+        try stdout.print("Granted principal id={d} ({s}) role={s} (policy epoch {d})\n", .{ pid, pname, role_s, ep });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "revoke")) {
+        const id_s = getFlag(rest, "--id") orelse return error.InvalidArgument;
+        const pid = try std.fmt.parseInt(u64, id_s, 10);
+        for (cur.principals) |op| {
+            var v = op.view();
+            if (v.id == pid) v.revoked = true;
+            try next_list.append(gpa, v);
+        }
+        const ep = try cp.publishPolicy(io, signer_kp, signer_id, next_list.items, nowNs());
+        try stdout.print("Revoked principal id={d} (policy epoch {d})\n", .{ pid, ep });
+        return;
+    }
+
+    return error.InvalidArgument;
+}
+
+fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("Usage: dgfs backend <add|remove|list> ...\n");
+        return error.InvalidArgument;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    const pd = getFlag(rest, "--pd") orelse return error.InvalidArgument;
+    const ns_id: u32 = if (getFlag(rest, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const pk_hex = getFlag(rest, "--cluster-pubkey") orelse return error.InvalidArgument;
+        const root_pk = try hexDecode32(pk_hex);
+        const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+        var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        defer pol.deinit(gpa);
+        var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+        defer {
+            for (bes.items) |b| b.deinit(gpa);
+            bes.deinit(gpa);
+        }
+        try stdout.print("Verified Federated Backends ({d}):\n", .{bes.items.len});
+        for (bes.items) |b| {
+            try stdout.print("  id={d:<4} kind={s:<8} prefix={s:<14} target={s:<32} policy={s}\n", .{
+                b.backend_id,
+                @tagName(b.kind),
+                b.mount_prefix,
+                b.target,
+                @tagName(b.conflict_policy),
+            });
+        }
+        return;
+    }
+
+    const key_path = getFlag(rest, "--admin-key") orelse return error.InvalidArgument;
+    const signer_kp = try loadKeypair0600(key_path);
+    const signer_id: u64 = if (getFlag(rest, "--signer-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    const root_pk = if (getFlag(rest, "--cluster-pubkey")) |h| try hexDecode32(h) else signer_kp.public_key.toBytes();
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+
+    if (std.mem.eql(u8, sub, "add")) {
+        const id = try std.fmt.parseInt(u32, getFlag(rest, "--id") orelse return error.InvalidArgument, 10);
+        const name = getFlag(rest, "--name") orelse return error.InvalidArgument;
+        const kind = gfs.backend.BackendKind.parseName(getFlag(rest, "--kind") orelse return error.InvalidArgument) orelse return error.InvalidArgument;
+        const prefix = getFlag(rest, "--prefix") orelse return error.InvalidArgument;
+        const target = getFlag(rest, "--target") orelse return error.InvalidArgument;
+        const cred_ref = getFlag(rest, "--cred") orelse "";
+        const conflict = if (getFlag(rest, "--conflict")) |c| (gfs.backend.ConflictPolicy.parseName(c) orelse return error.InvalidArgument) else .gfs_wins;
+
+        try cp.addBackend(io, signer_kp, signer_id, .{
+            .backend_id = id,
+            .kind = kind,
+            .conflict_policy = conflict,
+            .name = name,
+            .mount_prefix = prefix,
+            .target = target,
+            .cred_ref = cred_ref,
+        }, nowNs());
+        try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s}\n", .{ id, name, @tagName(kind), prefix, target });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "remove")) {
+        const id = try std.fmt.parseInt(u32, getFlag(rest, "--id") orelse return error.InvalidArgument, 10);
+        try cp.removeBackend(io, signer_kp, signer_id, id, nowNs());
+        try stdout.print("Removed backend id={d}\n", .{id});
+        return;
+    }
+
+    return error.InvalidArgument;
+}
+
+fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--ro] <mountpoint>\n");
+        return error.InvalidArgument;
+    };
+    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
+    const root_pk = try hexDecode32(pk_hex);
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    const principal_id: u64 = if (getFlag(args, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    const read_only = hasFlag(args, "--ro");
+    const mountpoint = args[args.len - 1];
+    if (std.mem.startsWith(u8, mountpoint, "--")) return error.InvalidArgument;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+
+    const policy = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    const need_perm = if (read_only) gfs.core.rbac.PERM_MOUNT_RO else gfs.core.rbac.PERM_MOUNT_RW;
+    try policy.authorize(principal_id, need_perm, nowNs());
+
+    var bes = try cp.loadVerifiedBackends(io, &policy, nowNs());
+    defer bes.deinit(gpa);
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, policy);
+    defer fs.deinit();
+
+    for (bes.items) |cfg| {
+        const driver: gfs.backend.Backend = switch (cfg.kind) {
+            .mounted => (try gfs.backend.mounted.MountedBackend.open(gpa, cfg.target)).backend(),
+            .s3 => blk: {
+                const creds = if (cfg.cred_ref.len > 0)
+                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                else
+                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
+                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
+            },
+            else => {
+                try stderr.print("Warning: skipping unimplemented backend kind {s} (id={d})\n", .{ @tagName(cfg.kind), cfg.backend_id });
+                cfg.deinit(gpa);
+                continue;
+            },
+        };
+        try fs.attachBackend(cfg, driver);
+    }
+
+    // Install SIGINT/SIGTERM handlers for clean unmount.
+    const sa: linux.Sigaction = .{
+        .handler = .{ .handler = handleSignal },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(.INT, &sa, null);
+    _ = linux.sigaction(.TERM, &sa, null);
+
+    const session = try gfs.fuse.FuseSession.mount(gpa, io, fs, .{
+        .mountpoint = mountpoint,
+        .read_only = read_only,
+    });
+    defer session.unmount();
+
+    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={})\n", .{
+        mountpoint,
+        principal_id,
+        fs.backends.items.len,
+        read_only,
+    });
     try stdout.flush();
+
+    while (!g_stop_signal.load(.acquire)) {
+        io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+    }
 }
 
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
-        \\dgfs — Distributed Global File System (TiKV + Local/NFS/SMB/Object)
+        \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS + S3/RustFS)
         \\
         \\Usage:
-        \\  dgfs --version           Show build version, commit, and profile
-        \\  dgfs --help              Show this help message
+        \\  dgfs keygen  --out <0600-keyfile>
+        \\  dgfs init    --pd <ip:port> --admin-key <keyfile> [--ns <id>]
+        \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
+        \\  dgfs backend <add|remove|list>   --pd <ip:port> ...
+        \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--ro] <mountpoint>
+        \\  dgfs --version
+        \\  dgfs --help
         \\
         \\Philosophies: 1. KISS  2. Performant  3. Beautiful  4. Secure
         \\

@@ -1,0 +1,468 @@
+//! Unified Native Storage Backend interface & canonical `BackendConfig` wire
+//! codec (charter §7.1–§7.2; decision 0003).
+//!
+//! Every storage backend — whether a locally mounted filesystem (Local Disk,
+//! kernel-mounted NFS, kernel-mounted SMB/CIFS via `mounted.zig`), Object/S3
+//! (RustFS/MinIO/AWS via `s3.zig`), or direct wire NFS/SMB — implements ONE
+//! clean `Backend` vtable.
+//!
+//! `BackendConfig` records are persisted in TiKV at `keyspace.backendRegistryKey`
+//! wrapped inside an Ed25519 `rbac.SignedControlEnvelope(PERM_BACKEND_ADMIN)`.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const checksum = @import("../core/checksum.zig");
+const errors = @import("../core/errors.zig");
+const fuzzkit = @import("../core/fuzzkit.zig");
+
+pub const BackendKind = enum(u8) {
+    /// Any locally mounted Linux filesystem path (ext4/XFS/ZFS/NVMe,
+    /// kernel-mounted NFSv3/v4.x, kernel-mounted SMB/CIFS, virtiofs).
+    mounted = 1,
+    /// S3-compatible object storage (RustFS, MinIO, Garage, AWS S3).
+    s3 = 2,
+    /// Direct userspace ONC-RPC/XDR NFSv3/v4.2 driver.
+    nfs = 3,
+    /// Direct userspace SMB 3.1.1 driver.
+    smb = 4,
+
+    pub fn fromByte(b: u8) ?BackendKind {
+        return switch (b) {
+            1 => .mounted,
+            2 => .s3,
+            3 => .nfs,
+            4 => .smb,
+            else => null,
+        };
+    }
+
+    pub fn parseName(s: []const u8) ?BackendKind {
+        if (std.ascii.eqlIgnoreCase(s, "mounted") or std.ascii.eqlIgnoreCase(s, "local") or std.ascii.eqlIgnoreCase(s, "nfs-mount")) return .mounted;
+        if (std.ascii.eqlIgnoreCase(s, "s3") or std.ascii.eqlIgnoreCase(s, "object") or std.ascii.eqlIgnoreCase(s, "rustfs")) return .s3;
+        if (std.ascii.eqlIgnoreCase(s, "nfs")) return .nfs;
+        if (std.ascii.eqlIgnoreCase(s, "smb")) return .smb;
+        return null;
+    }
+};
+
+pub const ConflictPolicy = enum(u8) {
+    gfs_wins = 0,
+    external_wins = 1,
+    quarantine = 2,
+
+    pub fn fromByte(b: u8) ?ConflictPolicy {
+        return switch (b) {
+            0 => .gfs_wins,
+            1 => .external_wins,
+            2 => .quarantine,
+            else => null,
+        };
+    }
+
+    pub fn parseName(s: []const u8) ?ConflictPolicy {
+        if (std.ascii.eqlIgnoreCase(s, "gfs-wins")) return .gfs_wins;
+        if (std.ascii.eqlIgnoreCase(s, "external-wins")) return .external_wins;
+        if (std.ascii.eqlIgnoreCase(s, "quarantine")) return .quarantine;
+        return null;
+    }
+};
+
+pub const BackendState = enum(u8) {
+    active = 0,
+    draining = 1,
+    offline = 2,
+
+    pub fn fromByte(b: u8) ?BackendState {
+        return switch (b) {
+            0 => .active,
+            1 => .draining,
+            2 => .offline,
+            else => null,
+        };
+    }
+};
+
+pub const FsMountClass = enum(u8) {
+    local_block,
+    nfs,
+    smb_cifs,
+    tmpfs,
+    object_s3,
+    other,
+};
+
+pub const BackendCaps = struct {
+    kind: BackendKind,
+    mount_class: FsMountClass,
+    supports_random_write: bool,
+    supports_punch_hole: bool,
+    supports_local_inotify: bool,
+    is_remote: bool,
+};
+
+pub const NativeStat = struct {
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+    ctime_ns: i64 = 0,
+    mode: u32 = 0o100644,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    is_dir: bool = false,
+    /// Native version tag (S3 ETag or formatted `(ino, mtime_ns, size)`).
+    etag_buf: [64]u8 = @splat(0),
+    etag_len: u8 = 0,
+
+    pub fn etag(self: *const NativeStat) []const u8 {
+        return self.etag_buf[0..self.etag_len];
+    }
+};
+
+pub const NativeDirEntry = struct {
+    name: []u8,
+    is_dir: bool,
+    size: u64 = 0,
+
+    pub fn deinit(self: NativeDirEntry, gpa: Allocator) void {
+        gpa.free(self.name);
+    }
+};
+
+pub const ListDirResult = struct {
+    entries: std.ArrayList(NativeDirEntry) = .empty,
+
+    pub fn deinit(self: *ListDirResult, gpa: Allocator) void {
+        for (self.entries.items) |e| e.deinit(gpa);
+        self.entries.deinit(gpa);
+    }
+};
+
+/// Unified async/Io backend vtable. Every native backend implements this ONE contract.
+pub const Backend = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        capabilities: *const fn (ptr: *anyopaque) BackendCaps,
+        readRange: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, offset: u64, dst: []u8) errors.Error!usize,
+        writeRange: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, offset: u64, src: []const u8) errors.Error!usize,
+        statNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!NativeStat,
+        createNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, mode: u32) errors.Error!void,
+        mkdirNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, mode: u32) errors.Error!void,
+        unlinkNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
+        rmdirNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
+        renameNative: *const fn (ptr: *anyopaque, io: Io, old_rel: []const u8, new_rel: []const u8) errors.Error!void,
+        truncateNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, size: u64) errors.Error!void,
+        fsyncNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
+        punchHoleNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, offset: u64, len: u64) errors.Error!void,
+        listDir: *const fn (ptr: *anyopaque, io: Io, gpa: Allocator, rel_dir: []const u8) errors.Error!ListDirResult,
+        deinit: *const fn (ptr: *anyopaque) void,
+    };
+
+    pub fn capabilities(self: Backend) BackendCaps {
+        return self.vtable.capabilities(self.ptr);
+    }
+    pub fn readRange(self: Backend, io: Io, rel_path: []const u8, offset: u64, dst: []u8) errors.Error!usize {
+        return self.vtable.readRange(self.ptr, io, rel_path, offset, dst);
+    }
+    pub fn writeRange(self: Backend, io: Io, rel_path: []const u8, offset: u64, src: []const u8) errors.Error!usize {
+        return self.vtable.writeRange(self.ptr, io, rel_path, offset, src);
+    }
+    pub fn statNative(self: Backend, io: Io, rel_path: []const u8) errors.Error!NativeStat {
+        return self.vtable.statNative(self.ptr, io, rel_path);
+    }
+    pub fn createNative(self: Backend, io: Io, rel_path: []const u8, mode: u32) errors.Error!void {
+        return self.vtable.createNative(self.ptr, io, rel_path, mode);
+    }
+    pub fn mkdirNative(self: Backend, io: Io, rel_path: []const u8, mode: u32) errors.Error!void {
+        return self.vtable.mkdirNative(self.ptr, io, rel_path, mode);
+    }
+    pub fn unlinkNative(self: Backend, io: Io, rel_path: []const u8) errors.Error!void {
+        return self.vtable.unlinkNative(self.ptr, io, rel_path);
+    }
+    pub fn rmdirNative(self: Backend, io: Io, rel_path: []const u8) errors.Error!void {
+        return self.vtable.rmdirNative(self.ptr, io, rel_path);
+    }
+    pub fn renameNative(self: Backend, io: Io, old_rel: []const u8, new_rel: []const u8) errors.Error!void {
+        return self.vtable.renameNative(self.ptr, io, old_rel, new_rel);
+    }
+    pub fn truncateNative(self: Backend, io: Io, rel_path: []const u8, size: u64) errors.Error!void {
+        return self.vtable.truncateNative(self.ptr, io, rel_path, size);
+    }
+    pub fn fsyncNative(self: Backend, io: Io, rel_path: []const u8) errors.Error!void {
+        return self.vtable.fsyncNative(self.ptr, io, rel_path);
+    }
+    pub fn punchHoleNative(self: Backend, io: Io, rel_path: []const u8, offset: u64, len: u64) errors.Error!void {
+        return self.vtable.punchHoleNative(self.ptr, io, rel_path, offset, len);
+    }
+    pub fn listDir(self: Backend, io: Io, gpa: Allocator, rel_dir: []const u8) errors.Error!ListDirResult {
+        return self.vtable.listDir(self.ptr, io, gpa, rel_dir);
+    }
+    pub fn deinit(self: Backend) void {
+        self.vtable.deinit(self.ptr);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Canonical `BackendConfig` Wire Codec (stored in TiKV inside SignedControlEnvelope)
+// ---------------------------------------------------------------------------
+
+pub const CONFIG_VERSION: u8 = 1;
+pub const MAX_NAME_LEN: usize = 64;
+pub const MAX_PREFIX_LEN: usize = 512;
+pub const MAX_TARGET_LEN: usize = 1024;
+pub const MAX_CRED_REF_LEN: usize = 256;
+
+pub const BackendConfigWire = extern struct {
+    version: u8,
+    kind: u8,
+    conflict_policy: u8,
+    state: u8,
+    write_exclusive: u8,
+    reserved0: [3]u8,
+    backend_id_le: [4]u8,
+    revalidate_ms_le: [4]u8,
+    name_len_le: [2]u8,
+    prefix_len_le: [2]u8,
+    target_len_le: [2]u8,
+    cred_len_le: [2]u8,
+    csum_le: [8]u8,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(BackendConfigWire) == 32);
+    std.debug.assert(@offsetOf(BackendConfigWire, "csum_le") == 24);
+}
+
+pub const ConfigError = error{
+    Truncated,
+    TrailingBytes,
+    UnsupportedVersion,
+    ChecksumMismatch,
+    InvalidEnum,
+    FieldTooLong,
+    OutOfMemory,
+};
+
+pub const BackendConfig = struct {
+    backend_id: u32,
+    kind: BackendKind,
+    conflict_policy: ConflictPolicy = .gfs_wins,
+    state: BackendState = .active,
+    write_exclusive: bool = false,
+    revalidate_ms: u32 = 1000,
+    name: []const u8,
+    /// Namespace prefix mapped to this backend (e.g. "/", "/local", "/nfs", "/s3").
+    mount_prefix: []const u8,
+    /// Local mount path (for `.mounted`) or endpoint/bucket URI (for `.s3`, `.nfs`, `.smb`).
+    target: []const u8,
+    /// Optional non-secret credential reference (env var name or local 0600 file path).
+    cred_ref: []const u8 = "",
+
+    pub fn encode(self: BackendConfig, gpa: Allocator) ConfigError![]u8 {
+        if (self.name.len == 0 or self.name.len > MAX_NAME_LEN) return error.FieldTooLong;
+        if (self.mount_prefix.len == 0 or self.mount_prefix.len > MAX_PREFIX_LEN or self.mount_prefix[0] != '/') return error.FieldTooLong;
+        if (self.target.len == 0 or self.target.len > MAX_TARGET_LEN) return error.FieldTooLong;
+        if (self.cred_ref.len > MAX_CRED_REF_LEN) return error.FieldTooLong;
+
+        const total = @sizeOf(BackendConfigWire) + self.name.len + self.mount_prefix.len + self.target.len + self.cred_ref.len;
+        const out = try gpa.alloc(u8, total);
+        var hdr: BackendConfigWire = .{
+            .version = CONFIG_VERSION,
+            .kind = @backingInt(self.kind),
+            .conflict_policy = @backingInt(self.conflict_policy),
+            .state = @backingInt(self.state),
+            .write_exclusive = if (self.write_exclusive) 1 else 0,
+            .reserved0 = @splat(0),
+            .backend_id_le = intToLe(u32, self.backend_id),
+            .revalidate_ms_le = intToLe(u32, self.revalidate_ms),
+            .name_len_le = intToLe(u16, @intCast(self.name.len)),
+            .prefix_len_le = intToLe(u16, @intCast(self.mount_prefix.len)),
+            .target_len_le = intToLe(u16, @intCast(self.target.len)),
+            .cred_len_le = intToLe(u16, @intCast(self.cred_ref.len)),
+            .csum_le = @splat(0),
+        };
+        var pos: usize = 0;
+        @memcpy(out[pos..][0..@sizeOf(BackendConfigWire)], std.mem.asBytes(&hdr));
+        pos += @sizeOf(BackendConfigWire);
+        @memcpy(out[pos..][0..self.name.len], self.name);
+        pos += self.name.len;
+        @memcpy(out[pos..][0..self.mount_prefix.len], self.mount_prefix);
+        pos += self.mount_prefix.len;
+        @memcpy(out[pos..][0..self.target.len], self.target);
+        pos += self.target.len;
+        @memcpy(out[pos..][0..self.cred_ref.len], self.cred_ref);
+        checksum.stamp(out, @offsetOf(BackendConfigWire, "csum_le"));
+        return out;
+    }
+
+    pub fn decode(bytes: []const u8) ConfigError!BackendConfig {
+        if (bytes.len < @sizeOf(BackendConfigWire)) return error.Truncated;
+        if (!checksum.verify(bytes, @offsetOf(BackendConfigWire, "csum_le"))) return error.ChecksumMismatch;
+
+        var hdr: BackendConfigWire = undefined;
+        @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(BackendConfigWire)]);
+        if (hdr.version != CONFIG_VERSION) return error.UnsupportedVersion;
+        if (hdr.reserved0[0] != 0 or hdr.reserved0[1] != 0 or hdr.reserved0[2] != 0) return error.InvalidEnum;
+        if (hdr.write_exclusive > 1) return error.InvalidEnum;
+
+        const kind = BackendKind.fromByte(hdr.kind) orelse return error.InvalidEnum;
+        const policy = ConflictPolicy.fromByte(hdr.conflict_policy) orelse return error.InvalidEnum;
+        const state = BackendState.fromByte(hdr.state) orelse return error.InvalidEnum;
+
+        const name_len: usize = leToInt(u16, hdr.name_len_le);
+        const prefix_len: usize = leToInt(u16, hdr.prefix_len_le);
+        const target_len: usize = leToInt(u16, hdr.target_len_le);
+        const cred_len: usize = leToInt(u16, hdr.cred_len_le);
+
+        if (name_len == 0 or name_len > MAX_NAME_LEN) return error.FieldTooLong;
+        if (prefix_len == 0 or prefix_len > MAX_PREFIX_LEN) return error.FieldTooLong;
+        if (target_len == 0 or target_len > MAX_TARGET_LEN) return error.FieldTooLong;
+        if (cred_len > MAX_CRED_REF_LEN) return error.FieldTooLong;
+
+        const expected = @sizeOf(BackendConfigWire) + name_len + prefix_len + target_len + cred_len;
+        if (bytes.len < expected) return error.Truncated;
+        if (bytes.len > expected) return error.TrailingBytes;
+
+        var pos: usize = @sizeOf(BackendConfigWire);
+        const name = bytes[pos..][0..name_len];
+        pos += name_len;
+        const prefix = bytes[pos..][0..prefix_len];
+        if (prefix[0] != '/') return error.InvalidEnum;
+        pos += prefix_len;
+        const target = bytes[pos..][0..target_len];
+        pos += target_len;
+        const cred = bytes[pos..][0..cred_len];
+
+        return .{
+            .backend_id = leToInt(u32, hdr.backend_id_le),
+            .kind = kind,
+            .conflict_policy = policy,
+            .state = state,
+            .write_exclusive = hdr.write_exclusive == 1,
+            .revalidate_ms = leToInt(u32, hdr.revalidate_ms_le),
+            .name = name,
+            .mount_prefix = prefix,
+            .target = target,
+            .cred_ref = cred,
+        };
+    }
+};
+
+pub const OwnedBackendConfig = struct {
+    backend_id: u32,
+    kind: BackendKind,
+    conflict_policy: ConflictPolicy,
+    state: BackendState,
+    write_exclusive: bool,
+    revalidate_ms: u32,
+    name: []u8,
+    mount_prefix: []u8,
+    target: []u8,
+    cred_ref: []u8,
+
+    pub fn fromView(gpa: Allocator, v: BackendConfig) Allocator.Error!OwnedBackendConfig {
+        const name = try gpa.dupe(u8, v.name);
+        errdefer gpa.free(name);
+        const prefix = try gpa.dupe(u8, v.mount_prefix);
+        errdefer gpa.free(prefix);
+        const target = try gpa.dupe(u8, v.target);
+        errdefer gpa.free(target);
+        const cred = try gpa.dupe(u8, v.cred_ref);
+        return .{
+            .backend_id = v.backend_id,
+            .kind = v.kind,
+            .conflict_policy = v.conflict_policy,
+            .state = v.state,
+            .write_exclusive = v.write_exclusive,
+            .revalidate_ms = v.revalidate_ms,
+            .name = name,
+            .mount_prefix = prefix,
+            .target = target,
+            .cred_ref = cred,
+        };
+    }
+
+    pub fn view(self: OwnedBackendConfig) BackendConfig {
+        return .{
+            .backend_id = self.backend_id,
+            .kind = self.kind,
+            .conflict_policy = self.conflict_policy,
+            .state = self.state,
+            .write_exclusive = self.write_exclusive,
+            .revalidate_ms = self.revalidate_ms,
+            .name = self.name,
+            .mount_prefix = self.mount_prefix,
+            .target = self.target,
+            .cred_ref = self.cred_ref,
+        };
+    }
+
+    pub fn deinit(self: OwnedBackendConfig, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.mount_prefix);
+        gpa.free(self.target);
+        gpa.free(self.cred_ref);
+    }
+};
+
+fn intToLe(comptime T: type, v: T) [@sizeOf(T)]u8 {
+    var out: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &out, v, .little);
+    return out;
+}
+
+fn leToInt(comptime T: type, bytes: [@sizeOf(T)]u8) T {
+    return std.mem.readInt(T, &bytes, .little);
+}
+
+pub const mounted = @import("mounted.zig");
+pub const s3 = @import("s3.zig");
+
+const testing = std.testing;
+
+test "BackendConfig wire codec round-trips and detects tampering" {
+    const gpa = testing.allocator;
+    const cfg: BackendConfig = .{
+        .backend_id = 3,
+        .kind = .s3,
+        .conflict_policy = .quarantine,
+        .state = .active,
+        .write_exclusive = false,
+        .revalidate_ms = 500,
+        .name = "rustfs-obj",
+        .mount_prefix = "/s3",
+        .target = "http://10.60.0.12:9000/dgfs-s3",
+        .cred_ref = "/etc/dgfs/rustfs.cred",
+    };
+    const enc = try cfg.encode(gpa);
+    defer gpa.free(enc);
+    const dec = try BackendConfig.decode(enc);
+    try testing.expectEqual(cfg.backend_id, dec.backend_id);
+    try testing.expectEqual(cfg.kind, dec.kind);
+    try testing.expectEqual(cfg.conflict_policy, dec.conflict_policy);
+    try testing.expectEqualStrings(cfg.name, dec.name);
+    try testing.expectEqualStrings(cfg.mount_prefix, dec.mount_prefix);
+    try testing.expectEqualStrings(cfg.target, dec.target);
+    try testing.expectEqualStrings(cfg.cred_ref, dec.cred_ref);
+
+    enc[5] ^= 0xFF;
+    try testing.expectError(error.ChecksumMismatch, BackendConfig.decode(enc));
+}
+
+fn backendConfigFuzz(_: void, smith: *std.testing.Smith) !void {
+    var buf: [512]u8 = undefined;
+    const len = smith.slice(&buf);
+    _ = BackendConfig.decode(buf[0..len]) catch {};
+}
+
+test "fuzz: BackendConfig decoder is total on arbitrary bytes" {
+    try fuzzkit.fuzz({}, backendConfigFuzz, .{
+        .corpus = &.{ fuzzkit.slice(&.{ 1, 1, 0, 0 }), fuzzkit.slice("corrupt-backend-record") },
+    });
+}
+
+test {
+    _ = mounted;
+    _ = s3;
+}
