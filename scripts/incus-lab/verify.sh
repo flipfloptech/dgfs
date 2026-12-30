@@ -97,12 +97,19 @@ dgfs backend list --pd "$PD" --cluster-pubkey "$ADMIN_PUB" >&2
 echo "$ADMIN_PUB"
 ')
 
+# Provision client2's 0600 Ed25519 identity key onto dgfs-client2 for mutual-auth peer wire!
+incus file pull dgfs-client/etc/dgfs/client2.key /tmp/dgfs-c2.key
+chmod 600 /tmp/dgfs-c2.key
+incus file push /tmp/dgfs-c2.key dgfs-client2/etc/dgfs/client2.key --mode 0600
+rm -f /tmp/dgfs-c2.key
+
 log "Cluster root pubkey: $ADMIN_PUB"
 
-# 2. Mount dgfs on dgfs-client (principal 100: sees /local + /nfs + /s3).
-log "Mounting dgfs on dgfs-client (Linux 7.4 FUSE-over-io_uring: /local + /nfs + /s3)..."
+# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh 10.60.0.13:7400).
+log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + encrypted peer mesh 10.60.0.13:7400)..."
 incus exec dgfs-client -- bash -euo pipefail -c "
-nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 \
+    --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -111,10 +118,11 @@ mountpoint -q /mnt/dgfs
 cat /tmp/dgfs-mount.log
 "
 
-# 3. Mount dgfs on dgfs-client2 (principal 101: NO local disk — sees ONLY /nfs + /s3!).
-log "Mounting dgfs on dgfs-client2 (Linux 7.4 FUSE-over-io_uring: shared /nfs + /s3 ONLY)..."
+# 3. Mount dgfs on dgfs-client2 (principal 101: shared /nfs + /s3 ONLY + encrypted peer mesh 10.60.0.14:7400).
+log "Mounting dgfs on dgfs-client2 (FUSE-over-io_uring + encrypted peer mesh 10.60.0.14:7400)..."
 incus exec dgfs-client2 -- bash -euo pipefail -c "
-nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 101 /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 101 \
+    --peer-listen 10.60.0.14:7400 --member-key /etc/dgfs/client2.key /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -178,4 +186,86 @@ echo "PASS: client1 read client2 files from BOTH /nfs and /s3!"
 incus exec dgfs-nfs -- grep -qx "hello-from-nfs-mount"   /export/dgfs/b.txt
 incus exec dgfs-nfs -- grep -qx "written-by-client2-nfs" /export/dgfs/from-c2.txt
 log "PASS: Native files verified directly on dgfs-nfs:/export/dgfs!"
-log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS PASSED!"
+
+# 8. Rung 4 LIVE CROSS-VM COHERENCE: GPFS Token Recall + FUSE_NOTIFY_INVAL_INODE!
+log "Testing cross-VM GPFS token recall + kernel cache invalidation..."
+incus exec dgfs-client  -- bash -euo pipefail -c 'echo "v1-initial-cached" >/mnt/dgfs/nfs/coherent.txt'
+incus exec dgfs-client2 -- bash -euo pipefail -c 'grep -qx "v1-initial-cached" /mnt/dgfs/nfs/coherent.txt'
+incus exec dgfs-client  -- bash -euo pipefail -c 'echo "v2-after-gpfs-recall" >/mnt/dgfs/nfs/coherent.txt'
+incus exec dgfs-client2 -- bash -euo pipefail -c 'grep -qx "v2-after-gpfs-recall" /mnt/dgfs/nfs/coherent.txt'
+log "PASS: Cross-VM GPFS token recall + FUSE_NOTIFY_INVAL_INODE verified!"
+
+# 9. Rung 4 LIVE CROSS-VM DISTRIBUTED POSIX fcntl (F_SETLK, F_GETLK, F_SETLKW) & BSD flock!
+log "Testing cross-VM distributed fcntl byte-range locks (F_SETLK, F_GETLK, F_SETLKW) and flock..."
+incus exec dgfs-client -- bash -euo pipefail -c '
+printf "0123456789abcdef0123456789abcdef\n" >/mnt/dgfs/nfs/locktest.bin
+rm -f /tmp/c1-locked /tmp/c1-flock
+nohup python3 -c "
+import fcntl, struct, time, os
+fd = os.open(\"/mnt/dgfs/nfs/locktest.bin\", os.O_RDWR)
+lk = struct.pack(\"hhlli4x\", fcntl.F_WRLCK, os.SEEK_SET, 0, 16, 0)
+fcntl.fcntl(fd, fcntl.F_SETLK, lk)
+open(\"/tmp/c1-locked\", \"w\").write(\"locked\\n\")
+time.sleep(2.5)
+os.close(fd)
+" >/tmp/c1-lock.log 2>&1 </dev/null &
+for _ in $(seq 1 40); do [[ -f /tmp/c1-locked ]] && break; sleep 0.1; done
+[[ -f /tmp/c1-locked ]]
+'
+
+incus exec dgfs-client2 -- python3 - <<'PY'
+import fcntl, struct, os, errno, time
+
+fd = os.open("/mnt/dgfs/nfs/locktest.bin", os.O_RDWR)
+# 1. F_GETLK must report remote F_WRLCK on [0..16)
+lk_probe = struct.pack("hhlli4x", fcntl.F_WRLCK, os.SEEK_SET, 4, 8, 0)
+res = fcntl.fcntl(fd, fcntl.F_GETLK, lk_probe)
+l_type, l_whence, l_start, l_len, l_pid = struct.unpack("hhlli4x", res[:struct.calcsize("hhlli4x")])
+assert l_type == fcntl.F_WRLCK, f"expected remote F_WRLCK, got {l_type}"
+print(f"PASS: client2 F_GETLK saw remote F_WRLCK (start={l_start}, len={l_len}, pid={l_pid})")
+
+# 2. Non-blocking F_SETLK must fail with EAGAIN/EACCES
+try:
+    fcntl.fcntl(fd, fcntl.F_SETLK, lk_probe)
+    raise AssertionError("FAIL: F_SETLK succeeded despite remote holder!")
+except BlockingIOError:
+    print("PASS: client2 non-blocking F_SETLK refused with EAGAIN!")
+
+# 3. Blocking F_SETLKW must wait until client1 closes, then succeed!
+t0 = time.monotonic()
+fcntl.fcntl(fd, fcntl.F_SETLKW, lk_probe)
+dt = time.monotonic() - t0
+assert dt >= 0.3, f"expected F_SETLKW to block for remote holder, took only {dt:.3f}s"
+print(f"PASS: client2 blocking F_SETLKW waited {dt:.2f}s and woke on remote unlock!")
+os.close(fd)
+PY
+
+# Cross-VM BSD flock test
+incus exec dgfs-client -- bash -euo pipefail -c '
+rm -f /tmp/c1-flock
+nohup python3 -c "
+import fcntl, time, os
+fd = os.open(\"/mnt/dgfs/nfs/locktest.bin\", os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(\"/tmp/c1-flock\", \"w\").write(\"locked\\n\")
+time.sleep(1.5)
+os.close(fd)
+" >/tmp/c1-flock.log 2>&1 </dev/null &
+for _ in $(seq 1 40); do [[ -f /tmp/c1-flock ]] && break; sleep 0.1; done
+[[ -f /tmp/c1-flock ]]
+'
+
+incus exec dgfs-client2 -- python3 - <<'PY'
+import fcntl, os, time
+fd = os.open("/mnt/dgfs/nfs/locktest.bin", os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    raise AssertionError("FAIL: flock(LOCK_NB) succeeded despite remote holder!")
+except BlockingIOError:
+    print("PASS: client2 flock(LOCK_EX|LOCK_NB) refused with EWOULDBLOCK!")
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("PASS: client2 blocking flock(LOCK_EX) acquired after remote unlock!")
+os.close(fd)
+PY
+
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 COHERENCE) PASSED!"

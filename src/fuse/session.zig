@@ -30,6 +30,7 @@ const log = @import("../core/log.zig");
 const thread_name = @import("../core/thread_name.zig");
 const keyspace = @import("../meta/keyspace.zig");
 const posix_fs = @import("../fs/posix.zig");
+const coherence_mod = @import("../coherence/coherence.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("fuse/session is Linux only (charter §1.2)");
@@ -40,6 +41,7 @@ pub const stats = struct {
     pub var fuse_errors: counters.ShardedCounter = .{};
     pub var fuse_uring_commits: counters.ShardedCounter = .{};
     pub var fuse_sideband_events: counters.ShardedCounter = .{};
+    pub var fuse_notify_invals: counters.ShardedCounter = .{};
 };
 
 pub const ENABLE_URING_PATH = "/sys/module/fuse/parameters/enable_uring";
@@ -63,6 +65,12 @@ pub const MountConfig = struct {
     read_only: bool = false,
     allow_other: bool = true,
     depth: u32 = DEFAULT_DEPTH,
+    coherence: ?*coherence_mod.CoherenceNode = null,
+};
+
+pub const DispatchExtra = struct {
+    coherence: ?*coherence_mod.CoherenceNode = null,
+    local_locks: ?*coherence_mod.LockManager = null,
 };
 
 fn cmdBytes(req: abi.fuse_uring_cmd_req) [uring128.cmd_len]u8 {
@@ -152,10 +160,37 @@ pub fn dispatchOp(
     req_payload: []const u8,
     reply_payload: []u8,
 ) DispatchResult {
+    return dispatchOpWith(fs, .{}, io, gpa, in_hdr, op_in, req_payload, reply_payload);
+}
+
+pub fn dispatchOpWith(
+    fs: *posix_fs.PosixFs,
+    extra: DispatchExtra,
+    io: Io,
+    gpa: Allocator,
+    in_hdr: abi.fuse_in_header,
+    op_in: []const u8,
+    req_payload: []const u8,
+    reply_payload: []u8,
+) DispatchResult {
     stats.fuse_requests.inc();
     const op = in_hdr.op();
     switch (op) {
-        .forget, .batch_forget, .interrupt, .notify_reply => {
+        .interrupt => {
+            if (abi.decodePrefix(abi.fuse_interrupt_in, op_in)) |intr| {
+                if (extra.coherence) |c| {
+                    _ = c.cancelLockWaiter(io, intr.unique);
+                } else if (extra.local_locks) |lm| {
+                    _ = lm.cancelWaiter(io, intr.unique);
+                }
+            }
+            return .{
+                .header = .{ .len = @sizeOf(abi.fuse_out_header), .@"error" = 0, .unique = in_hdr.unique },
+                .payload_len = 0,
+                .no_reply = true,
+            };
+        },
+        .forget, .batch_forget, .notify_reply => {
             return .{
                 .header = .{ .len = @sizeOf(abi.fuse_out_header), .@"error" = 0, .unique = in_hdr.unique },
                 .payload_len = 0,
@@ -171,7 +206,7 @@ pub fn dispatchOp(
         else => {},
     }
 
-    if (dispatchOpInner(fs, io, gpa, in_hdr, op_in, req_payload, reply_payload)) |plen| {
+    if (dispatchOpInner(fs, extra, io, gpa, in_hdr, op_in, req_payload, reply_payload)) |plen| {
         return .{
             .header = .{
                 .len = @intCast(@sizeOf(abi.fuse_out_header) + plen),
@@ -196,6 +231,7 @@ pub fn dispatchOp(
 
 fn dispatchOpInner(
     fs: *posix_fs.PosixFs,
+    extra: DispatchExtra,
     io: Io,
     gpa: Allocator,
     in_hdr: abi.fuse_in_header,
@@ -209,11 +245,14 @@ fn dispatchOpInner(
     return switch (op) {
         .lookup => blk: {
             const name_pair = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .ms, .whole_file);
             const st = try fs.lookup(io, in_hdr.nodeid, name_pair.s);
+            if (extra.coherence) |c| try c.acquireToken(io, st.ino, .ms, .whole_file);
             const entry = fuseEntryFromStat(st);
             break :blk writeReplyStruct(reply_payload, entry);
         },
         .getattr => blk: {
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .ms, .whole_file);
             const st = try fs.getattr(io, in_hdr.nodeid);
             const out: abi.fuse_attr_out = .{
                 .attr_valid = 1,
@@ -225,6 +264,7 @@ fn dispatchOpInner(
         },
         .setattr => blk: {
             const sa = abi.decodePrefix(abi.fuse_setattr_in, op_in) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             const st = try fs.setattr(io, in_hdr.nodeid, .{
                 .valid = sa.valid,
                 .mode = sa.mode,
@@ -246,18 +286,21 @@ fn dispatchOpInner(
         .mkdir => blk: {
             const mk = abi.decodePrefix(abi.fuse_mkdir_in, op_in) orelse break :blk error.InvalidArgument;
             const np = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             const st = try fs.mkdir(io, caller, in_hdr.nodeid, np.s, mk.mode & ~mk.umask);
             break :blk writeReplyStruct(reply_payload, fuseEntryFromStat(st));
         },
         .mknod => blk: {
             const mn = abi.decodePrefix(abi.fuse_mknod_in, op_in) orelse break :blk error.InvalidArgument;
             const np = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             const st = try fs.create(io, caller, in_hdr.nodeid, np.s, mn.mode & ~mn.umask, mn.rdev);
             break :blk writeReplyStruct(reply_payload, fuseEntryFromStat(st));
         },
         .create => blk: {
             const cr = abi.decodePrefix(abi.fuse_create_in, op_in) orelse break :blk error.InvalidArgument;
             const np = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             const st = try fs.create(io, caller, in_hdr.nodeid, np.s, cr.mode & ~cr.umask, 0);
             try fs.open(io, st.ino, true);
             const entry = fuseEntryFromStat(st);
@@ -272,11 +315,13 @@ fn dispatchOpInner(
         },
         .unlink => blk: {
             const np = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             try fs.unlink(io, in_hdr.nodeid, np.s);
             break :blk 0;
         },
         .rmdir => blk: {
             const np = extractCString(req_payload) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
             try fs.rmdir(io, in_hdr.nodeid, np.s);
             break :blk 0;
         },
@@ -303,6 +348,10 @@ fn dispatchOpInner(
             const rn = abi.decodePrefix(abi.fuse_rename_in, op_in) orelse break :blk error.InvalidArgument;
             const p1 = extractCString(req_payload) orelse break :blk error.InvalidArgument;
             const p2 = extractCString(p1.rest) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| {
+                try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
+                if (rn.newdir != in_hdr.nodeid) try c.acquireToken(io, rn.newdir, .mx, .whole_file);
+            }
             try fs.rename(io, in_hdr.nodeid, p1.s, rn.newdir, p2.s, 0);
             break :blk 0;
         },
@@ -310,6 +359,10 @@ fn dispatchOpInner(
             const rn = abi.decodePrefix(abi.fuse_rename2_in, op_in) orelse break :blk error.InvalidArgument;
             const p1 = extractCString(req_payload) orelse break :blk error.InvalidArgument;
             const p2 = extractCString(p1.rest) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| {
+                try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
+                if (rn.newdir != in_hdr.nodeid) try c.acquireToken(io, rn.newdir, .mx, .whole_file);
+            }
             try fs.rename(io, in_hdr.nodeid, p1.s, rn.newdir, p2.s, rn.flags);
             break :blk 0;
         },
@@ -328,6 +381,7 @@ fn dispatchOpInner(
         },
         .read => blk: {
             const rd = abi.decodePrefix(abi.fuse_read_in, op_in) orelse break :blk error.InvalidArgument;
+            if (extra.coherence) |c| try c.acquireToken(io, in_hdr.nodeid, .dr, .{ .start = rd.offset, .end = rd.offset +| rd.size });
             const want: usize = @min(@as(usize, rd.size), reply_payload.len);
             const n = try fs.read(io, in_hdr.nodeid, rd.offset, reply_payload[0..want]);
             break :blk @intCast(n);
@@ -335,13 +389,74 @@ fn dispatchOpInner(
         .write => blk: {
             const wr = abi.decodePrefix(abi.fuse_write_in, op_in) orelse break :blk error.InvalidArgument;
             if (wr.size > req_payload.len) break :blk error.InvalidArgument;
+            if (extra.coherence) |c| {
+                try c.acquireToken(io, in_hdr.nodeid, .dw, .{ .start = wr.offset, .end = wr.offset +| wr.size });
+                try c.acquireToken(io, in_hdr.nodeid, .mx, .whole_file);
+            }
             const kill_priv = (wr.write_flags & abi.FUSE_WRITE_KILL_SUIDGID) != 0;
             const n = try fs.write(io, in_hdr.nodeid, wr.offset, req_payload[0..wr.size], kill_priv);
             const out: abi.fuse_write_out = .{ .size = @intCast(n), .padding = 0 };
             break :blk writeReplyStruct(reply_payload, out);
         },
-        .flush, .releasedir, .fsyncdir, .syncfs, .access => 0,
+        .flush => blk: {
+            if (abi.decodePrefix(abi.fuse_flush_in, op_in)) |fl| {
+                if (extra.coherence) |c| {
+                    c.unlockOwner(io, in_hdr.nodeid, .posix, fl.lock_owner);
+                } else if (extra.local_locks) |lm| {
+                    lm.unlockOwner(io, in_hdr.nodeid, .posix, .{ .member_id = 0, .owner_id = fl.lock_owner });
+                }
+            }
+            break :blk 0;
+        },
+        .getlk => blk: {
+            const lk = abi.decodePrefix(abi.fuse_lk_in, op_in) orelse break :blk error.InvalidArgument;
+            const req = lockReqFromFuse(lk, if (extra.coherence) |c| c.member_id else 0);
+            const res = if (extra.coherence) |c|
+                try c.getLock(io, in_hdr.nodeid, req)
+            else if (extra.local_locks) |lm|
+                lm.getLock(io, in_hdr.nodeid, req)
+            else
+                break :blk error.NotImplemented;
+            const out: abi.fuse_lk_out = .{
+                .lk = .{ .start = res.start, .end = res.end, .type = res.lock_type, .pid = res.pid },
+            };
+            break :blk writeReplyStruct(reply_payload, out);
+        },
+        .setlk => blk: {
+            const lk = abi.decodePrefix(abi.fuse_lk_in, op_in) orelse break :blk error.InvalidArgument;
+            const req = lockReqFromFuse(lk, if (extra.coherence) |c| c.member_id else 0);
+            if (extra.coherence) |c| {
+                try c.setLock(io, in_hdr.nodeid, req);
+            } else if (extra.local_locks) |lm| {
+                try lm.setLock(io, in_hdr.nodeid, req);
+            } else {
+                break :blk error.NotImplemented;
+            }
+            break :blk 0;
+        },
+        .setlkw => blk: {
+            const lk = abi.decodePrefix(abi.fuse_lk_in, op_in) orelse break :blk error.InvalidArgument;
+            const req = lockReqFromFuse(lk, if (extra.coherence) |c| c.member_id else 0);
+            if (extra.coherence) |c| {
+                try c.setLockWait(io, in_hdr.nodeid, req, in_hdr.unique);
+            } else if (extra.local_locks) |lm| {
+                try lm.setLockWait(io, in_hdr.nodeid, req, in_hdr.unique);
+            } else {
+                break :blk error.NotImplemented;
+            }
+            break :blk 0;
+        },
+        .releasedir, .fsyncdir, .syncfs, .access => 0,
         .release => blk: {
+            if (abi.decodePrefix(abi.fuse_release_in, op_in)) |rel| {
+                if ((rel.release_flags & abi.FUSE_RELEASE_FLOCK_UNLOCK) != 0) {
+                    if (extra.coherence) |c| {
+                        c.unlockOwner(io, in_hdr.nodeid, .flock, rel.lock_owner);
+                    } else if (extra.local_locks) |lm| {
+                        lm.unlockOwner(io, in_hdr.nodeid, .flock, .{ .member_id = 0, .owner_id = rel.lock_owner });
+                    }
+                }
+            }
             try fs.release(io, in_hdr.nodeid);
             break :blk 0;
         },
@@ -464,6 +579,17 @@ fn dispatchOpInner(
     };
 }
 
+fn lockReqFromFuse(lk: abi.fuse_lk_in, member_id: u64) coherence_mod.locks.LockReq {
+    return .{
+        .kind = if ((lk.lk_flags & abi.FUSE_LK_FLOCK) != 0) .flock else .posix,
+        .owner = .{ .member_id = member_id, .owner_id = lk.owner },
+        .pid = lk.lk.pid,
+        .lock_type = lk.lk.type,
+        .start = lk.lk.start,
+        .end = lk.lk.end,
+    };
+}
+
 fn writeReplyStruct(dst: []u8, val: anytype) errors.Error!u32 {
     const bytes = abi.encode(val);
     if (bytes.len > dst.len) return error.BufferTooSmall;
@@ -475,6 +601,21 @@ fn writeReplyStruct(dst: []u8, val: anytype) errors.Error!u32 {
 // Live Linux >= 7.4 FUSE-over-io_uring Buffer-Pool Mount Session
 // ---------------------------------------------------------------------------
 
+const AsyncReply = struct {
+    ent: u32,
+    commit_id: u64,
+    header: abi.fuse_out_header,
+};
+
+const SetlkwTask = struct {
+    worker: *QueueWorker,
+    ent: u32,
+    commit_id: u64,
+    ino: u64,
+    unique: u64,
+    req: coherence_mod.locks.LockReq,
+};
+
 const QueueWorker = struct {
     session: *FuseSession,
     qid: u16,
@@ -483,6 +624,9 @@ const QueueWorker = struct {
     headers: []abi.fuse_uring_req_header,
     iovs: [][2]RegIov,
     thread: ?std.Thread = null,
+    pending_mu: Io.Mutex = .init,
+    pending_replies: std.ArrayList(AsyncReply) = .empty,
+    in_flight_async: std.atomic.Value(u32) = .init(0),
 
     fn start(self: *QueueWorker) !void {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
@@ -578,10 +722,16 @@ const QueueWorker = struct {
         // 3. Steady-state delivery -> dispatch -> COMMIT_AND_FETCH loop.
         var cqes: [64]uring128.Cqe32 = undefined;
         while (!self.session.stop.load(.acquire)) {
-            _ = ring.submitAndWaitTimed(1, 200 * std.time.ns_per_ms) catch |e| switch (e) {
+            self.drainAsyncReplies(&ring);
+            const wait_ns: u64 = if (self.in_flight_async.load(.acquire) > 0)
+                5 * std.time.ns_per_ms
+            else
+                200 * std.time.ns_per_ms;
+            _ = ring.submitAndWaitTimed(1, wait_ns) catch |e| switch (e) {
                 error.Interrupted => continue,
                 else => break,
             };
+            self.drainAsyncReplies(&ring);
             const n = ring.copyCqes(&cqes, 0) catch break;
             for (cqes[0..n]) |cqe| {
                 const ent: u32 = @truncate(cqe.user_data);
@@ -607,9 +757,18 @@ const QueueWorker = struct {
                     self.pushRegister(&ring, ent);
                     continue;
                 }
+
+                // Contended FUSE_SETLKW offload: try fast non-blocking acquire first;
+                // only spawn an async waiter on actual contention so this queue thread
+                // NEVER stalls other requests (like same-CPU F_UNLCK!).
+                if (in_hdr.op() == .setlkw) {
+                    if (self.tryDispatchSetlkwAsync(&ring, ent, ent_io.commit_id, in_hdr, &hdr.op_in)) continue;
+                }
+
                 const slot_buf = self.pool_mmap[off..][0..PAYLOAD_SZ];
-                const res = dispatchOp(
+                const res = dispatchOpWith(
                     self.session.fs,
+                    self.session.dispatchExtra(),
                     self.session.io,
                     self.session.gpa,
                     in_hdr,
@@ -623,6 +782,100 @@ const QueueWorker = struct {
                 stats.fuse_uring_commits.inc();
             }
         }
+        // Wait for any in-flight async SETLKW helpers before tearing down.
+        while (self.in_flight_async.load(.acquire) > 0) {
+            self.session.io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+
+    fn drainAsyncReplies(self: *QueueWorker, ring: *uring128.Ring128) void {
+        if (self.in_flight_async.load(.acquire) == 0) return;
+        self.pending_mu.lockUncancelable(self.session.io);
+        defer self.pending_mu.unlock(self.session.io);
+        for (self.pending_replies.items) |r| {
+            const hdr = &self.headers[r.ent];
+            hdr.in_out[0..@sizeOf(abi.fuse_out_header)].* = abi.encode(r.header);
+            hdr.ring_ent_in_out.payload_sz = 0;
+            self.pushCommit(ring, r.ent, r.commit_id);
+            stats.fuse_uring_commits.inc();
+            _ = self.in_flight_async.fetchSub(1, .acq_rel);
+        }
+        self.pending_replies.clearRetainingCapacity();
+    }
+
+    fn tryDispatchSetlkwAsync(self: *QueueWorker, ring: *uring128.Ring128, ent: u32, commit_id: u64, in_hdr: abi.fuse_in_header, op_in: []const u8) bool {
+        const lk = abi.decodePrefix(abi.fuse_lk_in, op_in) orelse return false;
+        const extra = self.session.dispatchExtra();
+        const req = lockReqFromFuse(lk, if (extra.coherence) |c| c.member_id else 0);
+        // Fast path: try immediate non-blocking acquire!
+        const fast_res = if (extra.coherence) |c|
+            c.setLock(self.session.io, in_hdr.nodeid, req)
+        else if (extra.local_locks) |lm|
+            lm.setLock(self.session.io, in_hdr.nodeid, req)
+        else
+            return false;
+
+        if (fast_res) |_| {
+            const hdr = &self.headers[ent];
+            hdr.in_out[0..@sizeOf(abi.fuse_out_header)].* = abi.encode(abi.fuse_out_header{
+                .len = @sizeOf(abi.fuse_out_header),
+                .@"error" = 0,
+                .unique = in_hdr.unique,
+            });
+            hdr.ring_ent_in_out.payload_sz = 0;
+            self.pushCommit(ring, ent, commit_id);
+            stats.fuse_uring_commits.inc();
+            return true;
+        } else |err| {
+            if (err != error.WouldBlock) return false;
+        }
+
+        // Contended: offload blocking wait to helper thread!
+        const task = self.session.gpa.create(SetlkwTask) catch return false;
+        task.* = .{
+            .worker = self,
+            .ent = ent,
+            .commit_id = commit_id,
+            .ino = in_hdr.nodeid,
+            .unique = in_hdr.unique,
+            .req = req,
+        };
+        _ = self.in_flight_async.fetchAdd(1, .acq_rel);
+        const th = std.Thread.spawn(.{}, runAsyncSetlkw, .{task}) catch {
+            _ = self.in_flight_async.fetchSub(1, .acq_rel);
+            self.session.gpa.destroy(task);
+            return false;
+        };
+        th.detach();
+        return true;
+    }
+
+    fn runAsyncSetlkw(task: *SetlkwTask) void {
+        const self = task.worker;
+        const extra = self.session.dispatchExtra();
+        const res = if (extra.coherence) |c|
+            c.setLockWait(self.session.io, task.ino, task.req, task.unique)
+        else if (extra.local_locks) |lm|
+            lm.setLockWait(self.session.io, task.ino, task.req, task.unique)
+        else
+            error.NotImplemented;
+
+        const err_val: i32 = if (res) |_| 0 else |e| blk: {
+            stats.fuse_errors.inc();
+            break :blk -@as(i32, @intCast(@backingInt(errors.toErrno(e))));
+        };
+        self.pending_mu.lockUncancelable(self.session.io);
+        self.pending_replies.append(self.session.gpa, .{
+            .ent = task.ent,
+            .commit_id = task.commit_id,
+            .header = .{
+                .len = @sizeOf(abi.fuse_out_header),
+                .@"error" = err_val,
+                .unique = task.unique,
+            },
+        }) catch {};
+        self.pending_mu.unlock(self.session.io);
+        self.session.gpa.destroy(task);
     }
 
     fn pushRegister(self: *QueueWorker, ring: *uring128.Ring128, ent: u32) void {
@@ -646,17 +899,57 @@ const QueueWorker = struct {
     }
 };
 
+const NotifyItem = struct {
+    ino: u64,
+    off: i64,
+    len: i64,
+};
+
 pub const FuseSession = struct {
     gpa: Allocator,
     io: Io,
     fs: *posix_fs.PosixFs,
+    coherence: ?*coherence_mod.CoherenceNode = null,
+    local_locks: coherence_mod.LockManager,
     mountpoint: []u8,
     fuse_fd: linux.fd_t,
     workers: []QueueWorker,
     sideband_thread: ?std.Thread = null,
+    notify_thread: ?std.Thread = null,
+    ntf_mu: Io.Mutex = .init,
+    ntf_cond: Io.Condition = .init,
+    ntf_queue: std.ArrayList(NotifyItem) = .empty,
     stop: std.atomic.Value(bool) = .init(false),
     armed_queues: std.atomic.Value(u32) = .init(0),
     setup_failed: std.atomic.Value(bool) = .init(false),
+
+    fn dispatchExtra(self: *FuseSession) DispatchExtra {
+        return .{ .coherence = self.coherence, .local_locks = &self.local_locks };
+    }
+
+    /// Queue an asynchronous `FUSE_NOTIFY_INVAL_INODE` frame to `/dev/fuse`.
+    /// Never blocks the caller (deadlock-freedom law proved in `tokens_model.zig`).
+    pub fn queueInvalInode(self: *FuseSession, ino: u64, off: i64, len: i64) void {
+        if (self.stop.load(.acquire)) return;
+        self.ntf_mu.lockUncancelable(self.io);
+        self.ntf_queue.append(self.gpa, .{ .ino = ino, .off = off, .len = len }) catch {};
+        self.ntf_cond.signal(self.io);
+        self.ntf_mu.unlock(self.io);
+    }
+
+    fn onTokenInvalidate(ctx: *anyopaque, ino: u64, is_data: bool, range: coherence_mod.tokens.ByteRange) void {
+        const self: *FuseSession = @ptrCast(@alignCast(ctx));
+        if (!is_data) {
+            self.queueInvalInode(ino, -1, 0);
+        } else {
+            const off: i64 = @intCast(@min(range.start, @as(u64, std.math.maxInt(i64))));
+            const len: i64 = if (range.end == std.math.maxInt(u64))
+                0
+            else
+                @intCast(@min(range.end -| range.start, @as(u64, std.math.maxInt(i64))));
+            self.queueInvalInode(ino, off, len);
+        }
+    }
 
     pub fn mount(gpa: Allocator, io: Io, fs: *posix_fs.PosixFs, cfg: MountConfig) errors.Error!*FuseSession {
         // Charter §1.2: enable FUSE io_uring BEFORE mount(2).
@@ -703,10 +996,13 @@ pub const FuseSession = struct {
             .gpa = gpa,
             .io = io,
             .fs = fs,
+            .coherence = cfg.coherence,
+            .local_locks = coherence_mod.LockManager.init(gpa),
             .mountpoint = mp_dup,
             .fuse_fd = fuse_fd,
             .workers = workers,
         };
+        if (cfg.coherence) |c| c.setInvalidateCallback(self, onTokenInvalidate);
 
         var built: usize = 0;
         errdefer {
@@ -751,14 +1047,20 @@ pub const FuseSession = struct {
         }
         if (self.setup_failed.load(.acquire)) return error.RingFailed;
 
-        // Start classical sideband reader for FORGET / INTERRUPT / DESTROY.
+        // Start classical sideband reader for FORGET / INTERRUPT / DESTROY and async notifier.
         self.sideband_thread = std.Thread.spawn(.{}, sidebandLoop, .{self}) catch return error.Unexpected;
+        self.notify_thread = std.Thread.spawn(.{}, notifyLoop, .{self}) catch return error.Unexpected;
         log.info("dgfs mounted on '{s}' (FUSE-over-io_uring buffer pools: {d} queues x depth {d})", .{ cfg.mountpoint, nqueues, depth });
         return self;
     }
 
     pub fn unmount(self: *FuseSession) void {
+        if (self.coherence) |c| c.clearInvalidateCallback();
         self.stop.store(true, .release);
+        self.ntf_mu.lockUncancelable(self.io);
+        self.ntf_cond.signal(self.io);
+        self.ntf_mu.unlock(self.io);
+
         var mp_z: [linux.PATH_MAX]u8 = undefined;
         @memcpy(mp_z[0..self.mountpoint.len], self.mountpoint);
         mp_z[self.mountpoint.len] = 0;
@@ -770,14 +1072,52 @@ pub const FuseSession = struct {
 
         for (self.workers) |*w| {
             if (w.thread) |t| t.join();
+            w.pending_replies.deinit(self.gpa);
             _ = linux.munmap(w.pool_mmap.ptr, w.pool_mmap.len);
             self.gpa.free(w.headers);
             self.gpa.free(w.iovs);
         }
         if (self.sideband_thread) |t| t.join();
+        if (self.notify_thread) |t| t.join();
+        self.ntf_queue.deinit(self.gpa);
+        self.local_locks.deinit();
         self.gpa.free(self.workers);
         self.gpa.free(self.mountpoint);
         self.gpa.destroy(self);
+    }
+
+    fn notifyLoop(self: *FuseSession) void {
+        var comm: thread_name.CommBuf = undefined;
+        _ = thread_name.nameCurrentThread(&comm, "gfs-fuse-ntf");
+
+        while (!self.stop.load(.acquire)) {
+            self.ntf_mu.lockUncancelable(self.io);
+            while (self.ntf_queue.items.len == 0 and !self.stop.load(.acquire)) {
+                self.ntf_cond.waitUncancelable(self.io, &self.ntf_mu);
+            }
+            if (self.stop.load(.acquire)) {
+                self.ntf_mu.unlock(self.io);
+                break;
+            }
+            const item = self.ntf_queue.orderedRemove(0);
+            self.ntf_mu.unlock(self.io);
+
+            const hdr = abi.encode(abi.fuse_out_header{
+                .len = @sizeOf(abi.fuse_out_header) + @sizeOf(abi.fuse_notify_inval_inode_out),
+                .@"error" = @intCast(@backingInt(abi.NotifyCode.inval_inode)),
+                .unique = 0,
+            });
+            const body = abi.encode(abi.fuse_notify_inval_inode_out{
+                .ino = item.ino,
+                .off = item.off,
+                .len = item.len,
+            });
+            var frame: [@sizeOf(abi.fuse_out_header) + @sizeOf(abi.fuse_notify_inval_inode_out)]u8 = undefined;
+            @memcpy(frame[0..hdr.len], &hdr);
+            @memcpy(frame[hdr.len..], &body);
+            _ = linux.write(self.fuse_fd, &frame, frame.len);
+            stats.fuse_notify_invals.inc();
+        }
     }
 
     fn sidebandLoop(self: *FuseSession) void {
@@ -803,14 +1143,24 @@ pub const FuseSession = struct {
             stats.fuse_sideband_events.inc();
             const in_hdr = abi.decodePrefix(abi.fuse_in_header, buf[0..nrc]) orelse continue;
             const op = in_hdr.op();
-            if (op == .forget or op == .batch_forget or op == .interrupt) continue;
+            const body = buf[@sizeOf(abi.fuse_in_header)..nrc];
+            if (op == .interrupt) {
+                if (abi.decodePrefix(abi.fuse_interrupt_in, body)) |intr| {
+                    if (self.coherence) |c| {
+                        _ = c.cancelLockWaiter(self.io, intr.unique);
+                    } else {
+                        _ = self.local_locks.cancelWaiter(self.io, intr.unique);
+                    }
+                }
+                continue;
+            }
+            if (op == .forget or op == .batch_forget) continue;
             if (op == .destroy) {
                 const oh = abi.encode(abi.fuse_out_header{ .len = @sizeOf(abi.fuse_out_header), .@"error" = 0, .unique = in_hdr.unique });
                 _ = linux.write(self.fuse_fd, &oh, oh.len);
                 break;
             }
-            const body = buf[@sizeOf(abi.fuse_in_header)..nrc];
-            const res = dispatchOp(self.fs, self.io, self.gpa, in_hdr, body, body, reply_buf[@sizeOf(abi.fuse_out_header)..]);
+            const res = dispatchOpWith(self.fs, self.dispatchExtra(), self.io, self.gpa, in_hdr, body, body, reply_buf[@sizeOf(abi.fuse_out_header)..]);
             if (!res.no_reply) {
                 const oh = abi.encode(res.header);
                 @memcpy(reply_buf[0..oh.len], &oh);
@@ -850,11 +1200,12 @@ fn performInitHandshake(fuse_fd: linux.fd_t) errors.Error!void {
 
     const want: u64 =
         abi.FUSE_ASYNC_READ |
+        abi.FUSE_POSIX_LOCKS |
+        abi.FUSE_FLOCK_LOCKS |
         abi.FUSE_BIG_WRITES |
         abi.FUSE_DONT_MASK |
         abi.FUSE_ATOMIC_O_TRUNC |
         abi.FUSE_EXPORT_SUPPORT |
-        abi.FUSE_POSIX_ACL |
         abi.FUSE_PARALLEL_DIROPS |
         abi.FUSE_MAX_PAGES |
         abi.FUSE_ABORT_ERROR |
@@ -1000,4 +1351,66 @@ test "FUSE dispatchOp exercises MKDIR, CREATE, WRITE, READ, READDIR, SETXATTR, G
     }, &.{}, &.{}, &reply);
     try testing.expectEqual(@as(i32, 0), sf_res.header.@"error");
     try testing.expectEqual(@as(u32, @sizeOf(abi.fuse_statfs_out)), sf_res.payload_len);
+
+    // 5. FUSE_SETLK / FUSE_GETLK / FUSE_FLUSH through DispatchExtra
+    var lm = coherence_mod.LockManager.init(gpa);
+    defer lm.deinit();
+    const extra: DispatchExtra = .{ .local_locks = &lm };
+
+    const lk1 = abi.encode(abi.fuse_lk_in{
+        .fh = entry.nodeid,
+        .owner = 101,
+        .lk = .{ .start = 0, .end = 63, .type = coherence_mod.locks.F_WRLCK, .pid = 4242 },
+        .lk_flags = 0,
+        .padding = 0,
+    });
+    const slk_res = dispatchOpWith(fs, extra, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.setlk),
+        .unique = 5,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 4242,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &lk1, &.{}, &reply);
+    try testing.expectEqual(@as(i32, 0), slk_res.header.@"error");
+
+    const lk2 = abi.encode(abi.fuse_lk_in{
+        .fh = entry.nodeid,
+        .owner = 202,
+        .lk = .{ .start = 10, .end = 20, .type = coherence_mod.locks.F_WRLCK, .pid = 4343 },
+        .lk_flags = 0,
+        .padding = 0,
+    });
+    const glk_res = dispatchOpWith(fs, extra, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.getlk),
+        .unique = 6,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 4343,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &lk2, &.{}, &reply);
+    try testing.expectEqual(@as(i32, 0), glk_res.header.@"error");
+    const glk_out = abi.decodePrefix(abi.fuse_lk_out, reply[0..glk_res.payload_len]).?;
+    try testing.expectEqual(coherence_mod.locks.F_WRLCK, glk_out.lk.type);
+    try testing.expectEqual(@as(u32, 4242), glk_out.lk.pid);
+
+    const fl_in = abi.encode(abi.fuse_flush_in{ .fh = entry.nodeid, .unused = 0, .padding = 0, .lock_owner = 101 });
+    _ = dispatchOpWith(fs, extra, io, gpa, .{
+        .len = 0,
+        .opcode = @backingInt(abi.Opcode.flush),
+        .unique = 7,
+        .nodeid = entry.nodeid,
+        .uid = 1000,
+        .gid = 1000,
+        .pid = 4242,
+        .total_extlen = 0,
+        .padding = 0,
+    }, &fl_in, &.{}, &reply);
+    try testing.expect(!lm.hasAnyLocks());
 }

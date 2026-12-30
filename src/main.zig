@@ -385,13 +385,17 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
 
 fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     const pd = getFlag(args, "--pd") orelse {
-        try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--ro] <mountpoint>\n");
+        try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--peer-listen <ip:port> --member-key <0600-keyfile>] [--ro] <mountpoint>\n");
         return error.InvalidArgument;
     };
     const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
     const root_pk = try hexDecode32(pk_hex);
     const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
     const principal_id: u64 = if (getFlag(args, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    const peer_listen = getFlag(args, "--peer-listen");
+    const peer_advertise = getFlag(args, "--peer-advertise");
+    const member_id: u64 = if (getFlag(args, "--member-id")) |s| try std.fmt.parseInt(u64, s, 10) else principal_id;
+    const member_key_path = getFlag(args, "--member-key");
     const read_only = hasFlag(args, "--ro");
     const mountpoint = args[args.len - 1];
     if (std.mem.startsWith(u8, mountpoint, "--")) return error.InvalidArgument;
@@ -406,6 +410,25 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
 
     var bes = try cp.loadVerifiedBackends(io, &policy, nowNs());
     defer bes.deinit(gpa);
+
+    var coherence_node: ?*gfs.coherence.CoherenceNode = null;
+    defer if (coherence_node) |c| c.deinit();
+    if (peer_listen) |listen| {
+        const key_path = member_key_path orelse {
+            try stderr.writeAll("Error: --peer-listen requires --member-key <0600-keyfile> for mutual Ed25519 peer authentication\n");
+            return error.AuthRequired;
+        };
+        const member_kp = try loadKeypair0600(key_path);
+        const peer_pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        coherence_node = try gfs.coherence.CoherenceNode.init(gpa, io, tikv.metaStore(), peer_pol, .{
+            .member_id = member_id,
+            .principal_id = principal_id,
+            .identity_kp = member_kp,
+            .listen_addr = listen,
+            .advertise_addr = peer_advertise,
+            .ns_id = ns_id,
+        });
+    }
 
     var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, policy);
     defer fs.deinit();
@@ -461,14 +484,16 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     const session = try gfs.fuse.FuseSession.mount(gpa, io, fs, .{
         .mountpoint = mountpoint,
         .read_only = read_only,
+        .coherence = coherence_node,
     });
     defer session.unmount();
 
-    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={})\n", .{
+    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={}, peer={s})\n", .{
         mountpoint,
         principal_id,
         fs.backends.items.len,
         read_only,
+        if (coherence_node) |c| c.advertise_addr else "standalone",
     });
     try stdout.flush();
 
@@ -486,7 +511,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs init    --pd <ip:port> --admin-key <keyfile> [--ns <id>]
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
         \\  dgfs backend <add|remove|list>   --pd <ip:port> ...
-        \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--ro] <mountpoint>
+        \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
+        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--ro] <mountpoint>
         \\  dgfs --version
         \\  dgfs --help
         \\
