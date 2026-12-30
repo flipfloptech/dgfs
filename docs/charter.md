@@ -135,16 +135,17 @@ No Rust FFI, no third-party gRPC/C++ library — built directly on our `std.Io` 
 Every key is big-endian, `memcmp`-ordered, and prefixed by `ns_id (u32)` + `slot_id (u16)` so all records belonging to one routing slot colocate inside **one TiKV Region** (unlocking TiKV 1PC for >95% of POSIX ops!):
 
 - **Global Control Prefix (`ns_id ‖ 0x0000 ‖ tag`):**
-  - `0x01`: Namespace config, format version, feature flags (`features_incompat`), `hash_seed`, `dir_spread_depth` (default 3).
-  - `0x02 ‖ backend_id`: Backend registry (kind `local|nfs|smb|s3`, mount/export/bucket URI, credentials ref, mount prefix / placement rules, conflict policy, state `Active|Draining|Offline`).
-  - `0x03 ‖ member_id`: Live cluster member registry (`{node_uuid, host_id, wire_endpoint, lease_expiry_ts, generation, fencing_epoch}`).
+  - `0x01`: Namespace config, format version, feature flags (`features_incompat`), `hash_seed`, `dir_spread_depth` (default 3) — **Ed25519 signed**.
+  - `0x02 ‖ backend_id`: Backend registry (kind `mounted|s3|nfs|smb`, local mount path / bucket / export URI, credentials ref, mount prefix / placement rules, conflict policy, state `Active|Draining|Offline`) — **Ed25519 signed by `PERM_BACKEND_ADMIN`**.
+  - `0x03 ‖ member_id`: Live cluster member registry (`{node_uuid, host_id, principal_id, wire_endpoint, lease_expiry_ts, generation, fencing_epoch}`).
   - `0x04 ‖ slot_id`: **Slot Lease Record** (`Unleased{generation, seq_floor}` | `Leased{holder_member_id, generation, expiry_ts, cursor_floor}`).
   - `0x05`: Global **`dir_rename` lease** (Lustre BFL — prevents concurrent cross-directory rename cycles cleanly).
-  - `0x06 ‖ (quota_type, id)`: Distributed quota limits, usage, checkpoints (`Qmt`/`Qsd` model carried from SqueezeFS §5.8).
+  - `0x06 ‖ (quota_type, id)`: Distributed quota limits, usage, checkpoints (`Qmt`/`Qsd` model carried from SqueezeFS §5.8) — **Ed25519 signed by `PERM_QUOTA_ADMIN`**.
   - `0x07 ‖ backend_id ‖ path_hash`: Reverse native-path index (maps external backend path/key → GFS `ino` for O(1) external change-event lookup and duplicate-ingest prevention!).
   - `0x08 ‖ member_id ‖ ino`: Per-member **Open File Lease** & **Distributed Lock Recovery Journal** (used to release locks and reap open-unlinked orphans if a node dies!).
   - `0x09 ‖ ino`: **Orphan Queue** (inodes with `nlink == 0` awaiting final open-reference close before backend physical deletion).
   - `0x0A ‖ priority ‖ ino`: **Materialization Queue** (dirty S3/staged overlays and deferred physical backend renames/cross-backend moves).
+  - `0x0B`: **Cluster RBAC Policy Record** (`policy_epoch`, Ed25519 principal pubkeys, `Perm` bitmasks, allowed namespace prefixes/backends, expiry/revocation — **Ed25519 signed by Cluster Root / `PERM_RBAC_ADMIN`**, decision 0003).
 
 - **Per-Slot Namespace Prefix (`ns_id ‖ slot_id (u16) ‖ ...`):**
   - Global inode encoding carried from SqueezeFS (§5.4): `W = 65,536`, `slot = (ino - 2) % W`, `ino = 1` pinned to slot `0`. Parent-affinity minting places a child in its parent's slot (up to the soft affinity ceiling; directories at depth ≤ `dir_spread_depth` spread across rotor slots to avoid single-Region hotspots under `mdtest`!).
@@ -214,25 +215,15 @@ Every backend implements ONE async vtable driven by `io_uring` and our `std.Io` 
 - `watchChanges(callback)` (backend-specific external change stream)
 
 ### 7.2 Backend-Specific Drivers (All Pure Zig over `io_uring`)
-1. **Local Disk (`src/backend/local/`):**
-   - Native Linux `io_uring` file I/O (`IORING_OP_READ`, `IORING_OP_WRITE`, `IORING_OP_FSYNC`, `IORING_OP_OPENAT`, `IORING_OP_STATX`, `IORING_OP_RENAMEAT`, `IORING_OP_UNLINKAT`, `IORING_OP_FALLOCATE`).
-   - Supports `O_DIRECT` (with alignment widening/bounce when needed) and native sparse `PUNCH_HOLE` / `fdatasync`.
-   - External change detection: `fanotify` (mount/subtree mark) or `inotify` + `statx` `(ino, mtime, ctime, size)` validation.
-2. **NFS (`src/backend/nfs/`):**
-   - Pure-Zig async **ONC-RPC / XDR** client over `io_uring` TCP sockets supporting **NFSv4.1/4.2** (preferred: compound ops, sessions, `change` attribute, `ALLOCATE`/`DEALLOCATE`, xattrs) and **NFSv3** (universal compatibility: `READ`/`WRITE`/`COMMIT`/`GETATTR`/`READDIRPLUS`/`CREATE`/`REMOVE`/`RENAME`).
-   - **Never relies on kernel NFS mounts** (eliminates FUSE-over-kernel-NFS deadlock, double-caching, and `root_squash` VFS errors).
-   - Handles `root_squash` gracefully: TiKV owns authoritative POSIX `uid`/`gid`/`mode`/xattrs; NFS errors on `SETATTR(uid/gid)` never fail POSIX `chown` unless configured strict-mirror.
-   - External change detection: NFSv4 `change` attribute / NFSv3 `(mtime, ctime, size)` validation on token acquire + bounded background directory revalidation.
-3. **SMB (`src/backend/smb/`):**
-   - Pure-Zig async **SMB 3.1.1** client over `io_uring` TCP (with AES-128/256-GCM encryption & signing, multi-credit pipelining, compound requests, `SMB2_READ`, `SMB2_WRITE`, `SMB2_FLUSH`, `SMB2_SET_INFO`, `SMB2_QUERY_DIRECTORY`, `SMB2_CHANGE_NOTIFY`).
-   - **POSIX gap bridging on SMB:**
-     - **Illegal chars / Case collisions:** Filenames containing `: * ? " < > | \`, trailing dots/spaces, or case-colliding siblings on a case-insensitive share are deterministically escaped on the SMB wire (e.g., UTF-8 PUA or `.gfs-esc-<hash>` suffix recorded in `BackendBinding.physical_key` with `ESCAPED_NAME` bit) while TiKV serves the exact POSIX name!
-     - **Open-unlinked files / Sharing violations:** Unlinking an open SMB file moves its physical handle to a per-share `.gfs-orphan/<ino>` staging path (or sets `FILE_DISPOSITION_DELETE` on last close) so Windows/Samba `STATUS_DELETE_PENDING` / sharing conflicts never break POSIX `unlink()`!
-   - External change detection: standing `SMB2_CHANGE_NOTIFY` subscription per watched directory + `LastWriteTime`/`ChangeTime`/`EndOfFile` validation.
-4. **Object / S3 (`src/backend/s3/`):**
+1. **Unified Mounted-Filesystem Backend (`src/backend/mounted/`, covers Local Disk + locally mounted NFS/SMB/CIFS — decision 0003):**
+   - Operates on **any locally mounted Linux filesystem path** (ext4, XFS, ZFS, NVMe, kernel-mounted NFSv3/v4.x, kernel-mounted SMB/CIFS, virtiofs) through ONE clean `io_uring` path driver (`openat` pinned to root `dirfd`, `IORING_OP_READ`, `IORING_OP_WRITE`, `IORING_OP_FSYNC`, `statx`, `renameat2`, `unlinkat`, `fallocate`).
+   - Probes mountpoint filesystem magic via `fstatfs(2)` and runtime capabilities automatically: `O_DIRECT` + `fallocate(PUNCH_HOLE)` + `fanotify`/`inotify` on local block filesystems; `statx` `(mtime, ctime, size, ino)` revalidation + graceful `root_squash`/`EOPNOTSUPP` handling on mounted NFS/CIFS paths!
+2. **Object / S3 (`src/backend/s3/`):**
    - Pure-Zig async **HTTP/1.1 + HTTP/2 + TLS + AWS SigV4** client over `io_uring` sockets (connection pooling, streaming ranged `GET`, `HEAD`, `PUT`, `DELETE`, `CopyObject`, `ListObjectsV2`, `CreateMultipartUpload`, `UploadPart`, **`UploadPartCopy`**, `CompleteMultipartUpload`, `AbortMultipartUpload`).
-   - Supports AWS S3, MinIO, Ceph RGW, Garage, GCS/Azure S3-compatible endpoints, path-style and virtual-hosted-style addressing.
+   - Supports **RustFS**, AWS S3, MinIO, Ceph RGW, Garage, GCS/Azure S3-compatible endpoints, path-style and virtual-hosted-style addressing.
    - External change detection: pluggable S3 Event Notification ingest (HTTP webhook / SQS / NATS / Kafka consumer) + `HEAD` (`ETag` + `Content-Length` + `Last-Modified`) validation + bounded prefix delta scanner.
+3. **Optional Direct Userspace NFS (`src/backend/nfs/`) & SMB (`src/backend/smb/`):**
+   - Pluggable behind the identical `Backend` vtable when a deployment wants kernel-mount-free direct wire access (pure-Zig ONC-RPC/XDR NFSv3/v4.2 and SMB 3.1.1 with AES-GCM encryption, illegal-char/case-collision escaping, `.gfs-orphan` staging, and `SMB2_CHANGE_NOTIFY`).
 
 ### 7.3 Data Plane Caching, Local NVMe WAL, & S3 `UploadPartCopy` Materialization
 Directly adapts SqueezeFS's R5 Memory Budget Authority (`src/mem/budget.zig`) and unified Sharded LRU Cache Core (`src/mem/cache.zig`):

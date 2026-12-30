@@ -8,6 +8,7 @@ pub const derive = @import("derive.zig");
 pub const errors = @import("errors.zig");
 pub const knobs = @import("knobs.zig");
 pub const log = @import("log.zig");
+pub const rbac = @import("rbac.zig");
 pub const thread_name = @import("thread_name.zig");
 pub const fuzzkit = if (@import("builtin").is_test) @import("fuzzkit.zig") else struct {};
 pub const testkit = if (@import("builtin").is_test) @import("testkit.zig") else struct {};
@@ -21,6 +22,7 @@ test {
     _ = errors;
     _ = knobs;
     _ = log;
+    _ = rbac;
     _ = thread_name;
     _ = fuzzkit;
     _ = testkit;

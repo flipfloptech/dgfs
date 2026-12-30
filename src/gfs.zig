@@ -8,6 +8,7 @@ pub const sync = @import("sync/sync.zig");
 pub const io = @import("io/io.zig");
 pub const exec = @import("exec/exec.zig");
 pub const mem = @import("mem/mem.zig");
+pub const meta = @import("meta/meta.zig");
 
 test {
     _ = core;
@@ -16,4 +17,5 @@ test {
     _ = io;
     _ = exec;
     _ = mem;
+    _ = meta;
 }
