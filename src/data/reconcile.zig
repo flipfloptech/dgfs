@@ -145,8 +145,10 @@ pub const Reconciler = struct {
         defer native_seen.deinit(self.gpa);
 
         for (native_list.entries.items) |nent| {
-            // Skip internal GFS conflict/orphan dotfiles so we don't recursively quarantine conflicts!
+            // Skip internal GFS conflict/orphan/identity dotfiles so we never ingest or quarantine them!
             if (std.mem.indexOf(u8, nent.name, ".gfs-conflict-") != null) continue;
+            if (std.mem.eql(u8, nent.name, backend_mod.identity.STAMP_FILENAME) or
+                std.mem.startsWith(u8, nent.name, ".dgfs-backend-id.tmp.")) continue;
             native_seen.put(self.gpa, nent.name, {}) catch return error.OutOfMemory;
 
             const child_rel = if (rel_dir.len == 0)

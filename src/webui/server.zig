@@ -36,6 +36,7 @@ const reconcile_mod = @import("../data/reconcile.zig");
 const posix_fs = @import("../fs/posix.zig");
 const quota_mod = @import("../fs/quota.zig");
 const fsck_mod = @import("../fs/fsck.zig");
+const identity_mod = @import("../backend/identity.zig");
 const fuse_session = @import("../fuse/session.zig");
 
 const http = @import("http.zig");
@@ -557,6 +558,11 @@ pub const WebServer = struct {
             tw_tikv,
         }) catch return error.OutOfMemory;
 
+        w.print("\"identity\":{{\"auto_discovered\":{d},\"mismatches\":{d}}},", .{
+            identity_mod.stats.backend_auto_discovered.load(),
+            identity_mod.stats.backend_identity_mismatches.load(),
+        }) catch return error.OutOfMemory;
+
         w.print("\"webui\":{{\"requests\":{d},\"sse_clients\":{d},\"upload_bytes\":{d},\"download_bytes\":{d},\"auth_failures\":{d},\"posix_denials\":{d},\"shed_throttles\":{d},\"mem_bytes\":{d},\"mem_cap_bytes\":{d}}},", .{
             stats.webui_requests.load(),
             stats.webui_sse_clients.load(),
@@ -584,6 +590,15 @@ pub const WebServer = struct {
             http.writeJsonString(w, be.config.mount_prefix) catch return error.OutOfMemory;
             w.writeAll(",\"target\":") catch return error.OutOfMemory;
             http.writeJsonString(w, be.config.target) catch return error.OutOfMemory;
+            w.writeAll(",\"mount_source\":") catch return error.OutOfMemory;
+            http.writeJsonString(w, be.config.mount_source) catch return error.OutOfMemory;
+            w.writeAll(",\"uuid\":") catch return error.OutOfMemory;
+            if (!identity_mod.isZeroUuid(be.config.backend_uuid)) {
+                const ustr = identity_mod.formatUuid(be.config.backend_uuid);
+                http.writeJsonString(w, &ustr) catch return error.OutOfMemory;
+            } else {
+                w.writeAll("\"\"") catch return error.OutOfMemory;
+            }
             w.writeAll(",\"conflict_policy\":") catch return error.OutOfMemory;
             http.writeJsonString(w, @tagName(be.config.conflict_policy)) catch return error.OutOfMemory;
             w.writeAll(",\"state\":") catch return error.OutOfMemory;

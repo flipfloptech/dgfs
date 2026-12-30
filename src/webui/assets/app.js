@@ -358,8 +358,10 @@
         </div>
         <div class="mono small">Namespace Prefix: <strong>${escHtml(b.prefix)}</strong></div>
         <div class="be-card-target mono">Target: ${escHtml(b.target)}</div>
+        ${b.mount_source ? `<div class="be-card-target mono small muted">Source: ${escHtml(b.mount_source)}</div>` : ""}
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
           <span class="badge badge-emerald">${escHtml(b.state)}</span>
+          ${b.uuid ? `<span class="badge badge-muted mono" title="Cryptographic .dgfs-backend-id UUID: ${escHtml(b.uuid)}">uuid: ${escHtml(b.uuid.slice(0, 8))}</span>` : ""}
           <span class="badge badge-muted">conflict: ${escHtml(b.conflict_policy)}</span>
           <span class="badge badge-muted">${b.supports_random_write ? "random-rw" : "WAL + UploadPartCopy"}</span>
         </div>

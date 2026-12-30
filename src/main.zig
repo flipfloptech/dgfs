@@ -29,11 +29,11 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_writer.interface;
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     // Validate all GFS_* env knobs before doing any work.
@@ -311,9 +311,135 @@ fn cmdRbac(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
     return error.InvalidArgument;
 }
 
+/// Parse repeatable `--map <id|name>=<local_path>` (and comma-separated lists).
+fn parseMapOverrides(gpa: std.mem.Allocator, args: []const []const u8) !std.ArrayList(gfs.backend.identity.LocalMapOverride) {
+    var out: std.ArrayList(gfs.backend.identity.LocalMapOverride) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--map")) {
+            var it = std.mem.splitScalar(u8, args[i + 1], ',');
+            while (it.next()) |part| {
+                const trimmed = std.mem.trim(u8, part, " \t");
+                if (trimmed.len == 0) continue;
+                const ov = gfs.backend.identity.LocalMapOverride.parse(trimmed) orelse return error.InvalidArgument;
+                try out.append(gpa, ov);
+            }
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// Fail-closed multi-client backend attacher shared by `mount`, `backend scan`,
+/// `materialize`, and `fsck`:
+///   - Enforces principal RBAC backend scope (when `enforce_principal_scope` is true).
+///   - For `.mounted` backends, resolves the local mountpoint via explicit `--map`,
+///     default `target`, or `/proc/self/mountinfo` auto-discovery AND strictly
+///     verifies BOTH `.dgfs-backend-id` UUID AND canonical shared mount source!
+fn attachVerifiedBackends(
+    gpa: std.mem.Allocator,
+    fs: *gfs.fs.PosixFs,
+    bes: *std.ArrayList(gfs.backend.OwnedBackendConfig),
+    overrides: []const gfs.backend.identity.LocalMapOverride,
+    principal_id: u64,
+    enforce_principal_scope: bool,
+    stderr: *std.Io.Writer,
+) !void {
+    var mount_tbl = gfs.backend.identity.readSystemMountTable(gpa) catch gfs.backend.identity.MountTable{};
+    defer mount_tbl.deinit(gpa);
+
+    var idx: usize = 0;
+    errdefer {
+        for (bes.items[idx..]) |b| b.deinit(gpa);
+    }
+    while (idx < bes.items.len) {
+        var cfg = bes.items[idx];
+        idx += 1;
+        if (enforce_principal_scope) {
+            if (fs.policy.findPrincipal(principal_id)) |pr| {
+                if (!pr.allowsBackend(cfg.backend_id)) {
+                    try stderr.print("Info: skipping backend id={d} ({s}) — outside principal {d} RBAC scope\n", .{ cfg.backend_id, cfg.name, principal_id });
+                    cfg.deinit(gpa);
+                    continue;
+                }
+            }
+        }
+        const driver: gfs.backend.Backend = switch (cfg.kind) {
+            .mounted => blk: {
+                const outcome = gfs.backend.identity.resolveMountedBackend(gpa, &mount_tbl, cfg, overrides) catch |err| {
+                    cfg.deinit(gpa);
+                    return err;
+                };
+                switch (outcome) {
+                    .not_present => {
+                        try stderr.print("Info: skipping mounted backend id={d} ({s}) — no locally mounted volume matched uuid/source on this node\n", .{
+                            cfg.backend_id,
+                            cfg.name,
+                        });
+                        cfg.deinit(gpa);
+                        continue;
+                    },
+                    .attached => |res| {
+                        defer res.deinit(gpa);
+                        const mb = gfs.backend.mounted.MountedBackend.open(gpa, res.local_path) catch |err| {
+                            try stderr.print("Info: skipping mounted backend id={d} ({s}) at '{s}' ({s})\n", .{
+                                cfg.backend_id,
+                                cfg.name,
+                                res.local_path,
+                                @errorName(err),
+                            });
+                            cfg.deinit(gpa);
+                            continue;
+                        };
+                        if (res.method != .default_target) {
+                            try stderr.print("Info: attached backend id={d} ({s}) at '{s}' via {s}\n", .{
+                                cfg.backend_id,
+                                cfg.name,
+                                res.local_path,
+                                @tagName(res.method),
+                            });
+                            // Reflect this node's actual resolved local path in live diagnostics & Web UI!
+                            const new_target = gpa.dupe(u8, res.local_path) catch |err| {
+                                mb.backend().deinit();
+                                cfg.deinit(gpa);
+                                return err;
+                            };
+                            gpa.free(cfg.target);
+                            cfg.target = new_target;
+                        }
+                        break :blk mb.backend();
+                    },
+                }
+            },
+            .s3 => blk: {
+                const creds = (if (cfg.cred_ref.len > 0)
+                    gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                else
+                    gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin")) catch |err| {
+                    cfg.deinit(gpa);
+                    return err;
+                };
+                const s3b = gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds) catch |err| {
+                    cfg.deinit(gpa);
+                    return err;
+                };
+                break :blk s3b.backend();
+            },
+            else => {
+                try stderr.print("Warning: skipping unimplemented backend kind {s} (id={d})\n", .{ @tagName(cfg.kind), cfg.backend_id });
+                cfg.deinit(gpa);
+                continue;
+            },
+        };
+        try fs.attachBackend(cfg, driver);
+    }
+    try stderr.flush();
+}
+
 fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len == 0) {
-        try stderr.writeAll("Usage: dgfs backend <add|remove|list> ...\n");
+        try stderr.writeAll("Usage: dgfs backend <add|remove|list|scan> ...\n");
         return error.InvalidArgument;
     }
     const sub = args[0];
@@ -337,11 +463,16 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         }
         try stdout.print("Verified Federated Backends ({d}):\n", .{bes.items.len});
         for (bes.items) |b| {
-            try stdout.print("  id={d:<4} kind={s:<8} prefix={s:<14} target={s:<32} policy={s}\n", .{
+            const uuid_buf = gfs.backend.identity.formatUuid(b.backend_uuid);
+            const uuid_short: []const u8 = if (gfs.backend.identity.isZeroUuid(b.backend_uuid)) "unpinned" else uuid_buf[0..8];
+            const src_disp: []const u8 = if (b.mount_source.len > 0) b.mount_source else "-";
+            try stdout.print("  id={d:<4} kind={s:<8} prefix={s:<14} target={s:<28} uuid={s:<8} source={s:<28} policy={s}\n", .{
                 b.backend_id,
                 @tagName(b.kind),
                 b.mount_prefix,
                 b.target,
+                uuid_short,
+                src_disp,
                 @tagName(b.conflict_policy),
             });
         }
@@ -353,6 +484,8 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         const root_pk = try hexDecode32(pk_hex);
         const principal_id: u64 = if (getFlag(rest, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
         const filter_be: ?u32 = if (getFlag(rest, "--backend")) |s| try std.fmt.parseInt(u32, s, 10) else null;
+        var map_overrides = try parseMapOverrides(gpa, rest);
+        defer map_overrides.deinit(gpa);
 
         const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
         const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
@@ -361,29 +494,7 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
 
         var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, pol);
         defer fs.deinit();
-        for (bes.items) |cfg| {
-            const driver: gfs.backend.Backend = switch (cfg.kind) {
-                .mounted => blk: {
-                    const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
-                        cfg.deinit(gpa);
-                        continue;
-                    };
-                    break :blk mb.backend();
-                },
-                .s3 => blk: {
-                    const creds = if (cfg.cred_ref.len > 0)
-                        try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
-                    else
-                        try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
-                    break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
-                },
-                else => {
-                    cfg.deinit(gpa);
-                    continue;
-                },
-            };
-            try fs.attachBackend(cfg, driver);
-        }
+        try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, false, stderr);
 
         const rec = gfs.data.Reconciler.init(gpa, fs);
         const rep = try rec.scanAll(io, filter_be);
@@ -412,17 +523,54 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         const target = getFlag(rest, "--target") orelse return error.InvalidArgument;
         const cred_ref = getFlag(rest, "--cred") orelse "";
         const conflict = if (getFlag(rest, "--conflict")) |c| (gfs.backend.ConflictPolicy.parseName(c) orelse return error.InvalidArgument) else .gfs_wins;
+        const req_uuid: ?[16]u8 = if (getFlag(rest, "--uuid")) |u_str|
+            (gfs.backend.identity.parseUuid(u_str) orelse return error.InvalidArgument)
+        else
+            null;
+
+        // Authorize signer BEFORE stamping any filesystem root so unauthorized callers cannot mutate disk!
+        {
+            var pre_pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+            defer pre_pol.deinit(gpa);
+            try pre_pol.authorize(signer_id, gfs.core.rbac.PERM_BACKEND_ADMIN, nowNs());
+        }
+
+        var backend_uuid: [16]u8 = req_uuid orelse @splat(0);
+        var detected_source: ?[]u8 = null;
+        defer if (detected_source) |s| gpa.free(s);
+
+        if (kind == .mounted) {
+            backend_uuid = try gfs.backend.identity.ensureStampAtPath(io, target, req_uuid);
+            var mtbl = gfs.backend.identity.readSystemMountTable(gpa) catch gfs.backend.identity.MountTable{};
+            defer mtbl.deinit(gpa);
+            detected_source = try gfs.backend.identity.detectCanonicalNetworkSource(gpa, &mtbl, target);
+        }
 
         try cp.addBackend(io, signer_kp, signer_id, .{
             .backend_id = id,
             .kind = kind,
             .conflict_policy = conflict,
+            .backend_uuid = backend_uuid,
             .name = name,
             .mount_prefix = prefix,
             .target = target,
             .cred_ref = cred_ref,
+            .mount_source = detected_source orelse "",
         }, nowNs());
-        try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s}\n", .{ id, name, @tagName(kind), prefix, target });
+        if (!gfs.backend.identity.isZeroUuid(backend_uuid)) {
+            const ustr = gfs.backend.identity.formatUuid(backend_uuid);
+            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s} uuid={s} source={s}\n", .{
+                id,
+                name,
+                @tagName(kind),
+                prefix,
+                target,
+                &ustr,
+                detected_source orelse "local",
+            });
+        } else {
+            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s}\n", .{ id, name, @tagName(kind), prefix, target });
+        }
         return;
     }
 
@@ -561,44 +709,9 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }
     defer if (coherence_node) |c| c.clearWalReadCallback();
 
-    for (bes.items) |cfg| {
-        // Respect principal's RBAC backend scope: skip backends outside this client's grant!
-        if (fs.policy.findPrincipal(principal_id)) |pr| {
-            if (!pr.allowsBackend(cfg.backend_id)) {
-                try stderr.print("Info: skipping backend id={d} ({s}) — outside principal {d} RBAC scope\n", .{ cfg.backend_id, cfg.name, principal_id });
-                cfg.deinit(gpa);
-                continue;
-            }
-        }
-        const driver: gfs.backend.Backend = switch (cfg.kind) {
-            .mounted => blk: {
-                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch |err| {
-                    try stderr.print("Info: skipping mounted backend id={d} ({s}) at '{s}' ({s} — not locally mounted on this node)\n", .{
-                        cfg.backend_id,
-                        cfg.name,
-                        cfg.target,
-                        @errorName(err),
-                    });
-                    cfg.deinit(gpa);
-                    continue;
-                };
-                break :blk mb.backend();
-            },
-            .s3 => blk: {
-                const creds = if (cfg.cred_ref.len > 0)
-                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
-                else
-                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
-                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
-            },
-            else => {
-                try stderr.print("Warning: skipping unimplemented backend kind {s} (id={d})\n", .{ @tagName(cfg.kind), cfg.backend_id });
-                cfg.deinit(gpa);
-                continue;
-            },
-        };
-        try fs.attachBackend(cfg, driver);
-    }
+    var map_overrides = try parseMapOverrides(gpa, args);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, true, stderr);
 
     // Install SIGINT/SIGTERM handlers for clean unmount.
     const sa: linux.Sigaction = .{
@@ -668,6 +781,7 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         if (webui_srv) |s| s.listen_addr_str else "off",
     });
     try stdout.flush();
+    try stderr.flush();
 
     while (!g_stop_signal.load(.acquire)) {
         io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
@@ -705,29 +819,9 @@ fn cmdMaterialize(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
     defer fs.deinit();
     if (local_wal) |w| fs.attachWal(w);
 
-    for (bes.items) |cfg| {
-        const driver: gfs.backend.Backend = switch (cfg.kind) {
-            .mounted => blk: {
-                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
-                    cfg.deinit(gpa);
-                    continue;
-                };
-                break :blk mb.backend();
-            },
-            .s3 => blk: {
-                const creds = if (cfg.cred_ref.len > 0)
-                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
-                else
-                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
-                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
-            },
-            else => {
-                cfg.deinit(gpa);
-                continue;
-            },
-        };
-        try fs.attachBackend(cfg, driver);
-    }
+    var map_overrides = try parseMapOverrides(gpa, args);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, true, stderr);
 
     var mat = gfs.data.Materializer.init(gpa, tikv.metaStore(), ns_id, .{
         .ctx = fs,
@@ -834,29 +928,9 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
 
     var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, gfs.core.rbac.ROOT_ADMIN_ID, pol);
     defer fs.deinit();
-    for (bes.items) |cfg| {
-        const driver: gfs.backend.Backend = switch (cfg.kind) {
-            .mounted => blk: {
-                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
-                    cfg.deinit(gpa);
-                    continue;
-                };
-                break :blk mb.backend();
-            },
-            .s3 => blk: {
-                const creds = if (cfg.cred_ref.len > 0)
-                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
-                else
-                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
-                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
-            },
-            else => {
-                cfg.deinit(gpa);
-                continue;
-            },
-        };
-        try fs.attachBackend(cfg, driver);
-    }
+    var map_overrides = try parseMapOverrides(gpa, args);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, gfs.core.rbac.ROOT_ADMIN_ID, false, stderr);
 
     const checker = gfs.fs.Fsck.init(gpa, fs);
     const rep = try checker.run(io, repair);
@@ -889,8 +963,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
         \\  dgfs fsck    --pd <ip:port> --cluster-pubkey <hex> [--repair]
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
-        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>]
-        \\               [--webui | -o webui,webui_bind=...,webui_ro,webui_token_file=...] [--ro] <mountpoint>
+        \\               [--map <id|name>=<local_path>] [--peer-listen <ip:port> --member-key <0600-keyfile>]
+        \\               [--wal-dir <dir>] [--webui | -o webui,webui_bind=...,webui_ro,webui_token_file=...] [--ro] <mountpoint>
         \\  dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--wal-dir <dir>] [--member-id <id>]
         \\  dgfs --version
         \\  dgfs --help

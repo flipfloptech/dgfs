@@ -207,11 +207,12 @@ pub const Backend = struct {
 // Canonical `BackendConfig` Wire Codec (stored in TiKV inside SignedControlEnvelope)
 // ---------------------------------------------------------------------------
 
-pub const CONFIG_VERSION: u8 = 1;
+pub const CONFIG_VERSION: u8 = 2;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_PREFIX_LEN: usize = 512;
 pub const MAX_TARGET_LEN: usize = 1024;
 pub const MAX_CRED_REF_LEN: usize = 256;
+pub const MAX_MOUNT_SOURCE_LEN: usize = 512;
 
 pub const BackendConfigWire = extern struct {
     version: u8,
@@ -222,16 +223,20 @@ pub const BackendConfigWire = extern struct {
     reserved0: [3]u8,
     backend_id_le: [4]u8,
     revalidate_ms_le: [4]u8,
+    /// Cryptographic 128-bit backend volume UUID (`.dgfs-backend-id`); zero = unpinned.
+    backend_uuid: [16]u8,
     name_len_le: [2]u8,
     prefix_len_le: [2]u8,
     target_len_le: [2]u8,
     cred_len_le: [2]u8,
+    source_len_le: [2]u8,
+    reserved1: [6]u8,
     csum_le: [8]u8,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(BackendConfigWire) == 32);
-    std.debug.assert(@offsetOf(BackendConfigWire, "csum_le") == 24);
+    std.debug.assert(@sizeOf(BackendConfigWire) == 56);
+    std.debug.assert(@offsetOf(BackendConfigWire, "csum_le") == 48);
 }
 
 pub const ConfigError = error{
@@ -251,6 +256,8 @@ pub const BackendConfig = struct {
     state: BackendState = .active,
     write_exclusive: bool = false,
     revalidate_ms: u32 = 1000,
+    /// Cryptographic 128-bit volume UUID stamped into `<root>/.dgfs-backend-id` (all zero = unpinned).
+    backend_uuid: [16]u8 = @splat(0),
     name: []const u8,
     /// Namespace prefix mapped to this backend (e.g. "/", "/local", "/nfs", "/s3").
     mount_prefix: []const u8,
@@ -258,14 +265,17 @@ pub const BackendConfig = struct {
     target: []const u8,
     /// Optional non-secret credential reference (env var name or local 0600 file path).
     cred_ref: []const u8 = "",
+    /// Canonical shared network mount source (e.g. `10.0.0.1:/export1` for NFS/SMB; empty for local disk/S3).
+    mount_source: []const u8 = "",
 
     pub fn encode(self: BackendConfig, gpa: Allocator) ConfigError![]u8 {
         if (self.name.len == 0 or self.name.len > MAX_NAME_LEN) return error.FieldTooLong;
         if (self.mount_prefix.len == 0 or self.mount_prefix.len > MAX_PREFIX_LEN or self.mount_prefix[0] != '/') return error.FieldTooLong;
         if (self.target.len == 0 or self.target.len > MAX_TARGET_LEN) return error.FieldTooLong;
         if (self.cred_ref.len > MAX_CRED_REF_LEN) return error.FieldTooLong;
+        if (self.mount_source.len > MAX_MOUNT_SOURCE_LEN) return error.FieldTooLong;
 
-        const total = @sizeOf(BackendConfigWire) + self.name.len + self.mount_prefix.len + self.target.len + self.cred_ref.len;
+        const total = @sizeOf(BackendConfigWire) + self.name.len + self.mount_prefix.len + self.target.len + self.cred_ref.len + self.mount_source.len;
         const out = try gpa.alloc(u8, total);
         var hdr: BackendConfigWire = .{
             .version = CONFIG_VERSION,
@@ -276,10 +286,13 @@ pub const BackendConfig = struct {
             .reserved0 = @splat(0),
             .backend_id_le = intToLe(u32, self.backend_id),
             .revalidate_ms_le = intToLe(u32, self.revalidate_ms),
+            .backend_uuid = self.backend_uuid,
             .name_len_le = intToLe(u16, @intCast(self.name.len)),
             .prefix_len_le = intToLe(u16, @intCast(self.mount_prefix.len)),
             .target_len_le = intToLe(u16, @intCast(self.target.len)),
             .cred_len_le = intToLe(u16, @intCast(self.cred_ref.len)),
+            .source_len_le = intToLe(u16, @intCast(self.mount_source.len)),
+            .reserved1 = @splat(0),
             .csum_le = @splat(0),
         };
         var pos: usize = 0;
@@ -292,6 +305,8 @@ pub const BackendConfig = struct {
         @memcpy(out[pos..][0..self.target.len], self.target);
         pos += self.target.len;
         @memcpy(out[pos..][0..self.cred_ref.len], self.cred_ref);
+        pos += self.cred_ref.len;
+        @memcpy(out[pos..][0..self.mount_source.len], self.mount_source);
         checksum.stamp(out, @offsetOf(BackendConfigWire, "csum_le"));
         return out;
     }
@@ -304,6 +319,7 @@ pub const BackendConfig = struct {
         @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(BackendConfigWire)]);
         if (hdr.version != CONFIG_VERSION) return error.UnsupportedVersion;
         if (hdr.reserved0[0] != 0 or hdr.reserved0[1] != 0 or hdr.reserved0[2] != 0) return error.InvalidEnum;
+        for (hdr.reserved1) |r| if (r != 0) return error.InvalidEnum;
         if (hdr.write_exclusive > 1) return error.InvalidEnum;
 
         const kind = BackendKind.fromByte(hdr.kind) orelse return error.InvalidEnum;
@@ -314,13 +330,15 @@ pub const BackendConfig = struct {
         const prefix_len: usize = leToInt(u16, hdr.prefix_len_le);
         const target_len: usize = leToInt(u16, hdr.target_len_le);
         const cred_len: usize = leToInt(u16, hdr.cred_len_le);
+        const source_len: usize = leToInt(u16, hdr.source_len_le);
 
         if (name_len == 0 or name_len > MAX_NAME_LEN) return error.FieldTooLong;
         if (prefix_len == 0 or prefix_len > MAX_PREFIX_LEN) return error.FieldTooLong;
         if (target_len == 0 or target_len > MAX_TARGET_LEN) return error.FieldTooLong;
         if (cred_len > MAX_CRED_REF_LEN) return error.FieldTooLong;
+        if (source_len > MAX_MOUNT_SOURCE_LEN) return error.FieldTooLong;
 
-        const expected = @sizeOf(BackendConfigWire) + name_len + prefix_len + target_len + cred_len;
+        const expected = @sizeOf(BackendConfigWire) + name_len + prefix_len + target_len + cred_len + source_len;
         if (bytes.len < expected) return error.Truncated;
         if (bytes.len > expected) return error.TrailingBytes;
 
@@ -333,6 +351,8 @@ pub const BackendConfig = struct {
         const target = bytes[pos..][0..target_len];
         pos += target_len;
         const cred = bytes[pos..][0..cred_len];
+        pos += cred_len;
+        const mount_source = bytes[pos..][0..source_len];
 
         return .{
             .backend_id = leToInt(u32, hdr.backend_id_le),
@@ -341,10 +361,12 @@ pub const BackendConfig = struct {
             .state = state,
             .write_exclusive = hdr.write_exclusive == 1,
             .revalidate_ms = leToInt(u32, hdr.revalidate_ms_le),
+            .backend_uuid = hdr.backend_uuid,
             .name = name,
             .mount_prefix = prefix,
             .target = target,
             .cred_ref = cred,
+            .mount_source = mount_source,
         };
     }
 };
@@ -356,10 +378,12 @@ pub const OwnedBackendConfig = struct {
     state: BackendState,
     write_exclusive: bool,
     revalidate_ms: u32,
+    backend_uuid: [16]u8 = @splat(0),
     name: []u8,
     mount_prefix: []u8,
     target: []u8,
     cred_ref: []u8,
+    mount_source: []u8,
 
     pub fn fromView(gpa: Allocator, v: BackendConfig) Allocator.Error!OwnedBackendConfig {
         const name = try gpa.dupe(u8, v.name);
@@ -369,6 +393,8 @@ pub const OwnedBackendConfig = struct {
         const target = try gpa.dupe(u8, v.target);
         errdefer gpa.free(target);
         const cred = try gpa.dupe(u8, v.cred_ref);
+        errdefer gpa.free(cred);
+        const src = try gpa.dupe(u8, v.mount_source);
         return .{
             .backend_id = v.backend_id,
             .kind = v.kind,
@@ -376,10 +402,12 @@ pub const OwnedBackendConfig = struct {
             .state = v.state,
             .write_exclusive = v.write_exclusive,
             .revalidate_ms = v.revalidate_ms,
+            .backend_uuid = v.backend_uuid,
             .name = name,
             .mount_prefix = prefix,
             .target = target,
             .cred_ref = cred,
+            .mount_source = src,
         };
     }
 
@@ -391,10 +419,12 @@ pub const OwnedBackendConfig = struct {
             .state = self.state,
             .write_exclusive = self.write_exclusive,
             .revalidate_ms = self.revalidate_ms,
+            .backend_uuid = self.backend_uuid,
             .name = self.name,
             .mount_prefix = self.mount_prefix,
             .target = self.target,
             .cred_ref = self.cred_ref,
+            .mount_source = self.mount_source,
         };
     }
 
@@ -403,6 +433,7 @@ pub const OwnedBackendConfig = struct {
         gpa.free(self.mount_prefix);
         gpa.free(self.target);
         gpa.free(self.cred_ref);
+        gpa.free(self.mount_source);
     }
 };
 
@@ -416,6 +447,7 @@ fn leToInt(comptime T: type, bytes: [@sizeOf(T)]u8) T {
     return std.mem.readInt(T, &bytes, .little);
 }
 
+pub const identity = @import("identity.zig");
 pub const mounted = @import("mounted.zig");
 pub const s3 = @import("s3.zig");
 
@@ -423,17 +455,20 @@ const testing = std.testing;
 
 test "BackendConfig wire codec round-trips and detects tampering" {
     const gpa = testing.allocator;
+    const sample_uuid: [16]u8 = .{ 0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00 };
     const cfg: BackendConfig = .{
         .backend_id = 3,
-        .kind = .s3,
+        .kind = .mounted,
         .conflict_policy = .quarantine,
         .state = .active,
         .write_exclusive = false,
         .revalidate_ms = 500,
-        .name = "rustfs-obj",
-        .mount_prefix = "/s3",
-        .target = "http://10.60.0.12:9000/dgfs-s3",
-        .cred_ref = "/etc/dgfs/rustfs.cred",
+        .backend_uuid = sample_uuid,
+        .name = "nfs-export1",
+        .mount_prefix = "/nfs",
+        .target = "/mnt/nfs",
+        .cred_ref = "",
+        .mount_source = "10.0.0.1:/export1",
     };
     const enc = try cfg.encode(gpa);
     defer gpa.free(enc);
@@ -441,10 +476,12 @@ test "BackendConfig wire codec round-trips and detects tampering" {
     try testing.expectEqual(cfg.backend_id, dec.backend_id);
     try testing.expectEqual(cfg.kind, dec.kind);
     try testing.expectEqual(cfg.conflict_policy, dec.conflict_policy);
+    try testing.expectEqualSlices(u8, &sample_uuid, &dec.backend_uuid);
     try testing.expectEqualStrings(cfg.name, dec.name);
     try testing.expectEqualStrings(cfg.mount_prefix, dec.mount_prefix);
     try testing.expectEqualStrings(cfg.target, dec.target);
     try testing.expectEqualStrings(cfg.cred_ref, dec.cred_ref);
+    try testing.expectEqualStrings(cfg.mount_source, dec.mount_source);
 
     enc[5] ^= 0xFF;
     try testing.expectError(error.ChecksumMismatch, BackendConfig.decode(enc));
@@ -458,11 +495,12 @@ fn backendConfigFuzz(_: void, smith: *std.testing.Smith) !void {
 
 test "fuzz: BackendConfig decoder is total on arbitrary bytes" {
     try fuzzkit.fuzz({}, backendConfigFuzz, .{
-        .corpus = &.{ fuzzkit.slice(&.{ 1, 1, 0, 0 }), fuzzkit.slice("corrupt-backend-record") },
+        .corpus = &.{ fuzzkit.slice(&.{ 2, 1, 0, 0 }), fuzzkit.slice("corrupt-backend-record") },
     });
 }
 
 test {
+    _ = identity;
     _ = mounted;
     _ = s3;
 }

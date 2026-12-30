@@ -41,10 +41,14 @@ pub fn classifyMagic(f_type: i64) backend_mod.FsMountClass {
 }
 
 /// Fail-closed relative path validation: rejects empty, leading `/`, trailing
-/// `/`, `.` or `..` components, `//`, or embedded NUL bytes.
+/// `/`, `.` or `..` components, `//`, embedded NUL bytes, or the internal
+/// root-level `.dgfs-backend-id` identity stamp file.
 pub fn validateRelPath(rel: []const u8) errors.Error!void {
     if (rel.len == 0 or rel.len >= linux.PATH_MAX) return error.InvalidArgument;
     if (rel[0] == '/' or rel[rel.len - 1] == '/') return error.InvalidArgument;
+    if (std.mem.eql(u8, rel, backend_mod.identity.STAMP_FILENAME) or
+        std.mem.startsWith(u8, rel, ".dgfs-backend-id.tmp."))
+        return error.PermissionDenied;
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |comp| {
         if (comp.len == 0) return error.InvalidArgument;
@@ -343,7 +347,10 @@ pub const MountedBackend = struct {
                 const ent: *const linux.dirent64 = @ptrCast(@alignCast(&buf[pos]));
                 const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
                 const name = std.mem.span(name_ptr);
-                if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                const is_internal_stamp = rel_dir.len == 0 and
+                    (std.mem.eql(u8, name, backend_mod.identity.STAMP_FILENAME) or
+                        std.mem.startsWith(u8, name, ".dgfs-backend-id.tmp."));
+                if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and !is_internal_stamp) {
                     const dup = gpa.dupe(u8, name) catch return error.OutOfMemory;
                     out.entries.append(gpa, .{
                         .name = dup,
@@ -408,4 +415,14 @@ test "MountedBackend: native data-in-place CRUD, hole punch, listDir, and path-e
     try be.unlinkNative(io, "team-a/renamed.bin");
     try be.rmdirNative(io, "team-a");
     try testing.expectError(error.FileNotFound, be.statNative(io, "team-a/renamed.bin"));
+
+    // `.dgfs-backend-id` identity stamp MUST be invisible to listDir and tamper-proof via backend ops!
+    _ = try backend_mod.identity.ensureStampAtPath(io, root_abs, null);
+    try testing.expectError(error.PermissionDenied, be.unlinkNative(io, backend_mod.identity.STAMP_FILENAME));
+    try testing.expectError(error.PermissionDenied, be.writeRange(io, backend_mod.identity.STAMP_FILENAME, 0, "forged"));
+    var root_ls = try be.listDir(io, gpa, "");
+    defer root_ls.deinit(gpa);
+    for (root_ls.entries.items) |ent| {
+        try testing.expect(!std.mem.eql(u8, ent.name, backend_mod.identity.STAMP_FILENAME));
+    }
 }

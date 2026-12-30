@@ -53,10 +53,18 @@ except urllib.error.HTTPError as e:
         raise
 PY
 
-# Clean up any prior mounts on both clients.
+# Clean up any prior mounts on both clients (and restore dgfs-client2 standard NFS mount if swapped by Step 14).
 cleanup() {
     incus exec dgfs-client  -- bash -c 'pkill -TERM dgfs 2>/dev/null || true; sleep 0.5; umount -l /mnt/dgfs 2>/dev/null || true' || true
-    incus exec dgfs-client2 -- bash -c 'pkill -TERM dgfs 2>/dev/null || true; sleep 0.5; umount -l /mnt/dgfs 2>/dev/null || true' || true
+    incus exec dgfs-client2 -- bash -c '
+        pkill -TERM dgfs 2>/dev/null || true; sleep 0.5; umount -l /mnt/dgfs 2>/dev/null || true
+        if mountpoint -q /mnt/old_nfs 2>/dev/null; then
+            umount -l /mnt/old_nfs 2>/dev/null || true
+            umount -l /mnt/nfs-backend 2>/dev/null || true
+            mount -t nfs4 10.60.0.12:/export/dgfs /mnt/nfs-backend 2>/dev/null || true
+        fi
+        rm -rf /var/lib/dgfs-local 2>/dev/null || true
+    ' || true
 }
 trap cleanup EXIT
 cleanup
@@ -543,4 +551,67 @@ FSCK_OUT=$(incus exec dgfs-client -- dgfs fsck --pd 10.60.0.10:2379 --ns "$NS_ID
 echo "$FSCK_OUT"
 incus exec dgfs-client -- dgfs fsck --pd 10.60.0.10:2379 --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" | grep -q "fsck clean=true"
 log "PASS: Online cluster fsck reported 100% CLEAN (0 dangling, 0 nlink, 0 orphan, 0 binding, 0 quota drift)!"
-log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNGS 3..7 COMPLETE) PASSED!"
+
+# 14. LIVE MULTI-CLIENT OVERLAPPING MOUNTPOINT TOPOLOGY PROOF (.dgfs-backend-id + /proc/self/mountinfo + --map)!
+log "Testing Multi-Client Mount Identity: colliding /var/lib/dgfs-local + swapped NFS exports (/mnt/nfs-backend=export2, /mnt/old_nfs=export1)..."
+incus exec dgfs-nfs -- bash -euo pipefail -c '
+mkdir -p /export/dgfs2 && chmod 0777 /export/dgfs2
+if ! grep -q "^/export/dgfs2 " /etc/exports; then
+    echo "/export/dgfs2 10.60.0.0/24(rw,sync,no_subtree_check,no_root_squash)" >> /etc/exports
+    exportfs -ra
+fi
+'
+
+# Swap dgfs-client2 into the exact Client 2 + Client 3 colliding-mountpoint scenario:
+#   - /var/lib/dgfs-local exists locally with a DIFFERENT .dgfs-backend-id UUID (different local disk at SAME path!)
+#   - /mnt/nfs-backend    mounted to 10.60.0.12:/export/dgfs2 (DIFFERENT NFS export at SAME path!)
+#   - /mnt/old_nfs        mounted to 10.60.0.12:/export/dgfs  (SAME NFS export at DIFFERENT path!)
+incus exec dgfs-client2 -- bash -euo pipefail -c "
+pkill -TERM dgfs 2>/dev/null || true; sleep 0.5; umount -l /mnt/dgfs 2>/dev/null || true
+mkdir -p /var/lib/dgfs-local /mnt/old_nfs
+printf 'dgfs-backend-id v1\nuuid=11111111-2222-4333-8444-55555555c202\n' >/var/lib/dgfs-local/.dgfs-backend-id
+echo 'WRONG-LOCAL-DISK-ON-CLIENT2' >/var/lib/dgfs-local/a.txt
+
+umount -l /mnt/nfs-backend
+mount -t nfs4 10.60.0.12:/export/dgfs2 /mnt/nfs-backend
+mount -t nfs4 10.60.0.12:/export/dgfs  /mnt/old_nfs
+
+# Negative proof: explicit --map 2=/mnt/nfs-backend (pointing Backend 2 at export2!) MUST FAIL LOUD!
+if dgfs mount --pd 10.60.0.10:2379 --ns $NS_ID --cluster-pubkey $ADMIN_PUB --principal-id 100 \
+    --map 2=/mnt/nfs-backend /mnt/dgfs >/tmp/dgfs-badmap.log 2>&1; then
+    echo 'FAIL: explicit --map pointing to wrong NFS export succeeded!' >&2
+    exit 1
+fi
+echo 'PASS: Explicit --map to wrong NFS export refused loud (fail-closed)!'
+
+# Auto-discovery mount (even as principal 100 who has RBAC access to Backend 1, 2, 3!):
+#   - Backend 1 (/var/lib/dgfs-local) MUST be refused (different local disk UUID!)
+#   - Backend 2 (/nfs) MUST refuse /mnt/nfs-backend (export2) and AUTO-DISCOVER /mnt/old_nfs (export1)!
+nohup dgfs mount --pd 10.60.0.10:2379 --ns $NS_ID --cluster-pubkey $ADMIN_PUB --principal-id 100 \
+    /mnt/dgfs >/tmp/dgfs-autodiscover.log 2>&1 </dev/null &
+for _ in \$(seq 1 30); do
+    if mountpoint -q /mnt/dgfs; then break; fi
+    sleep 0.5
+done
+mountpoint -q /mnt/dgfs
+cat /tmp/dgfs-autodiscover.log
+
+# 1. Confirm Backend 2 was auto-discovered at /mnt/old_nfs!
+grep -q \"attached backend id=2 (nfs-mount) at '/mnt/old_nfs' via auto_discovered_source\" /tmp/dgfs-autodiscover.log
+
+# 2. Confirm Backend 1 (/local) was NOT silently attached to client2's colliding /var/lib/dgfs-local!
+grep -q 'skipping mounted backend id=1 (local-fs)' /tmp/dgfs-autodiscover.log
+if cat /mnt/dgfs/local/a.txt 2>/dev/null | grep -q 'WRONG-LOCAL-DISK-ON-CLIENT2'; then
+    echo 'FAIL: silent corruption! Read foreign local disk at colliding /var/lib/dgfs-local!' >&2
+    exit 1
+fi
+echo 'PASS: Foreign local disk at colliding /var/lib/dgfs-local refused fail-closed!'
+
+# 3. Confirm reads & writes on /mnt/dgfs/nfs hit export1 via auto-discovered /mnt/old_nfs (NOT export2)!
+grep -qx 'hello-from-nfs-mount' /mnt/dgfs/nfs/b.txt
+echo 'written-via-autodiscovered-old-nfs' >/mnt/dgfs/nfs/autodiscover.txt
+"
+incus exec dgfs-nfs -- grep -qx "written-via-autodiscovered-old-nfs" /export/dgfs/autodiscover.txt
+incus exec dgfs-nfs -- test ! -e /export/dgfs2/autodiscover.txt
+log "PASS: Multi-client overlapping mountpoints verified live (foreign local disk refused, wrong NFS export refused, /mnt/old_nfs auto-discovered)!"
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNGS 3..7 + MULTI-MOUNT IDENTITY) PASSED!"
