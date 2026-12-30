@@ -1,0 +1,19 @@
+//! dgfs root library module.
+
+pub const core = @import("core/core.zig");
+pub const model = struct {
+    pub const explorer = @import("model/explorer.zig");
+};
+pub const sync = @import("sync/sync.zig");
+pub const io = @import("io/io.zig");
+pub const exec = @import("exec/exec.zig");
+pub const mem = @import("mem/mem.zig");
+
+test {
+    _ = core;
+    _ = model.explorer;
+    _ = sync;
+    _ = io;
+    _ = exec;
+    _ = mem;
+}
