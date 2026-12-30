@@ -305,32 +305,61 @@
 
   function renderTopology(s) {
     const bes = s.backends || [];
+    const peerTxt = s.mount.peer_addr || "standalone";
+    const peerShort = peerTxt.length > 22 ? peerTxt.slice(0, 21) + "…" : peerTxt;
+    const count = Math.max(1, bes.length);
+    const boxH = 44;
+    const gap = count > 3 ? 10 : 14;
+    const totalH = count * boxH + (count - 1) * gap;
+    const startY = Math.max(14, Math.round((220 - totalH) / 2));
+
     const beNodes = bes.map((b, i) => {
-      const y = 30 + i * (160 / Math.max(1, bes.length));
-      const col = b.kind === "s3" ? "#a78bfa" : (b.name.includes("nfs") ? "#f59e0b" : "#38bdf8");
+      const y = startY + i * (boxH + gap);
+      const cy = y + boxH / 2;
+      const col = b.kind === "s3" ? "#a78bfa" : (b.mount_class === "nfs" || b.name.includes("nfs") ? "#f59e0b" : "#38bdf8");
+      const label = b.mount_class && b.mount_class !== "other" ? b.mount_class : b.kind;
       return `
-        <line x1="210" y1="110" x2="310" y2="${y + 20}" stroke="${col}" stroke-opacity="0.45" stroke-width="1.6" stroke-dasharray="4 3"/>
-        <rect x="310" y="${y}" width="150" height="40" rx="8" fill="rgba(20,26,36,0.9)" stroke="${col}" stroke-opacity="0.6"/>
-        <text x="322" y="${y + 17}" fill="currentColor" font-size="11.5" font-weight="600">${escHtml(b.name)}</text>
-        <text x="322" y="${y + 32}" fill="#7c8aa0" font-size="10" font-family="monospace">${escHtml(b.prefix)} (${escHtml(b.kind)})</text>
+        <path d="M 342 110 C 368 110, 368 ${cy}, 394 ${cy}" fill="none" stroke="${col}" stroke-opacity="0.55" stroke-width="1.6" stroke-dasharray="4 3"/>
+        <circle cx="342" cy="110" r="2.6" fill="#10b981"/>
+        <circle cx="394" cy="${cy}" r="2.6" fill="${col}"/>
+        <g clip-path="url(#be-clip-${i})">
+          <rect x="394" y="${y}" width="158" height="${boxH}" rx="9" fill="rgba(20,26,36,0.9)" stroke="${col}" stroke-opacity="0.6"/>
+          <text x="406" y="${y + 18}" fill="currentColor" font-size="11.5" font-weight="600">${escHtml(b.name)}</text>
+          <text x="406" y="${y + 34}" fill="#7c8aa0" font-size="9.5" font-family="monospace">${escHtml(b.prefix)} · ${escHtml(label)}</text>
+        </g>
       `;
     }).join("");
 
+    const beClips = bes.map((_, i) => {
+      const y = startY + i * (boxH + gap);
+      return `<clipPath id="be-clip-${i}"><rect x="394" y="${y}" width="158" height="${boxH}" rx="9"/></clipPath>`;
+    }).join("");
+
     $("topology-diagram").innerHTML = `
-      <svg viewBox="0 0 475 220" preserveAspectRatio="xMidYMid meet">
-        <rect x="10" y="78" width="108" height="64" rx="10" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-opacity="0.55"/>
-        <text x="22" y="102" fill="currentColor" font-size="11.5" font-weight="650">Linux 7.4 FUSE</text>
-        <text x="22" y="118" fill="#38bdf8" font-size="10" font-family="monospace">io_uring pools</text>
-        <text x="22" y="132" fill="#7c8aa0" font-size="9.5" font-family="monospace">${fmtInt(s.fuse.requests)} ops</text>
+      <svg viewBox="0 0 560 220" preserveAspectRatio="xMidYMid meet">
+        <defs>
+          <clipPath id="daemon-clip"><rect x="156" y="46" width="186" height="128" rx="10"/></clipPath>
+          ${beClips}
+        </defs>
 
-        <line x1="118" y1="110" x2="142" y2="110" stroke="#38bdf8" stroke-width="1.8"/>
+        <rect x="8" y="76" width="122" height="68" rx="10" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-opacity="0.55"/>
+        <text x="20" y="100" fill="currentColor" font-size="11.5" font-weight="650">Linux 7.4 FUSE</text>
+        <text x="20" y="116" fill="#38bdf8" font-size="9.5" font-family="monospace">io_uring pools</text>
+        <text x="20" y="132" fill="#7c8aa0" font-size="9.5" font-family="monospace">${fmtInt(s.fuse.requests)} ops</text>
 
-        <rect x="142" y="54" width="128" height="112" rx="10" fill="rgba(16,185,129,0.10)" stroke="#10b981" stroke-opacity="0.55"/>
-        <text x="154" y="78" fill="currentColor" font-size="12" font-weight="700">dgfs Daemon</text>
-        <text x="154" y="96" fill="#10b981" font-size="10" font-family="monospace">TiKV 1PC + PD</text>
-        <text x="154" y="114" fill="#a78bfa" font-size="10" font-family="monospace">Peer Mesh: ${escHtml(s.mount.peer_addr)}</text>
-        <text x="154" y="132" fill="#f59e0b" font-size="10" font-family="monospace">WAL: ${s.mount.wal_dir ? "NVMe Active" : "Off"}</text>
-        <text x="154" y="150" fill="#7c8aa0" font-size="9.5" font-family="monospace">${fmtInt(s.coherence.token_active)} tok · ${fmtInt(s.coherence.lock_fcntl_acquires)} lk</text>
+        <line x1="130" y1="110" x2="156" y2="110" stroke="#38bdf8" stroke-width="1.8"/>
+        <circle cx="130" cy="110" r="2.6" fill="#38bdf8"/>
+        <circle cx="156" cy="110" r="2.6" fill="#10b981"/>
+
+        <rect x="156" y="46" width="186" height="128" rx="10" fill="rgba(16,185,129,0.10)" stroke="#10b981" stroke-opacity="0.55"/>
+        <g clip-path="url(#daemon-clip)">
+          <text x="168" y="70" fill="currentColor" font-size="12" font-weight="700">dgfs Daemon</text>
+          <text x="168" y="89" fill="#10b981" font-size="9.5" font-family="monospace">TiKV 1PC + PD</text>
+          <text x="168" y="107" fill="#a78bfa" font-size="9.5" font-family="monospace"><title>Peer Mesh: ${escHtml(peerTxt)}</title>Peer: ${escHtml(peerShort)}</text>
+          <text x="168" y="125" fill="#f59e0b" font-size="9.5" font-family="monospace">WAL: ${s.mount.wal_dir ? "NVMe Active" : "Off"}</text>
+          <text x="168" y="143" fill="#38bdf8" font-size="9.5" font-family="monospace">Web: ${s.webui.tls ? "TLS 1.3 HTTPS" : "HTTP"}</text>
+          <text x="168" y="161" fill="#7c8aa0" font-size="9" font-family="monospace">${fmtInt(s.coherence.token_active)} tok · ${fmtInt(s.coherence.lock_fcntl_acquires)} lk</text>
+        </g>
 
         ${beNodes}
       </svg>
