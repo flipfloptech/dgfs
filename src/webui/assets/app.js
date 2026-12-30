@@ -917,6 +917,18 @@
     } catch (e) { toast(e.message, "err"); }
   };
 
+  $("btn-ins-clone").onclick = async () => {
+    const p = state.inspector.path;
+    if (!p) return;
+    const dst = prompt("Instant O(1) CoW Clone destination path:", p + ".clone");
+    if (!dst || dst === p) return;
+    try {
+      const r = await api("/api/v1/fs/clone", { method: "POST", body: JSON.stringify({ from: p, to: dst }) });
+      toast(`O(1) CoW cloned ${p} → ${dst} (${fmtBytes(r.size)})`);
+      refreshAllPanes();
+    } catch (e) { toast(e.message, "err"); }
+  };
+
   $("btn-ins-materialize").onclick = async () => {
     const p = state.inspector.path;
     if (!p) return;

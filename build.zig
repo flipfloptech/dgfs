@@ -80,6 +80,21 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
+    // ---- Direct-Bypass C Client SDK (`libdgfs.so` + `sdk/dgfs.h`, charter §12 Rung 10) ----
+    const sdk_lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "dgfs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sdk_lib.zig"),
+            .target = target,
+            .optimize = exe_optimize,
+            .link_libc = true,
+        }),
+    });
+    const sdk_step = b.step("sdk", "Build libdgfs.so C Client SDK and install sdk/dgfs.h");
+    sdk_step.dependOn(&b.addInstallArtifact(sdk_lib, .{}).step);
+    sdk_step.dependOn(&b.addInstallHeaderFile(b.path("sdk/dgfs.h"), "dgfs.h").step);
+
     // ---- unit, model, and fuzz-mirror tests ----
     const unit_tests = b.addTest(.{
         .name = "dgfs-unit",

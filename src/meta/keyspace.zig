@@ -40,6 +40,7 @@ pub const ControlTag = enum(u8) {
     orphan = 0x09,
     materialize_q = 0x0A,
     rbac_policy = 0x0B,
+    cow_ref = 0x0C,
 };
 
 pub const SlotKind = enum(u8) {
@@ -114,6 +115,7 @@ pub const QuotaKeyBuf = [11]u8;
 pub const OrphanKeyBuf = [14]u8;
 pub const MaterializeKeyBuf = [14]u8;
 pub const RevPathKeyBuf = [18]u8;
+pub const CowRefKeyBuf = [18]u8;
 
 fn writeSlotHeader(buf: []u8, ns_id: u32, slot: u16, kind: SlotKind) void {
     std.mem.writeInt(u32, buf[0..4], ns_id, .big);
@@ -251,6 +253,15 @@ pub fn materializeQueueKey(ns_id: u32, ino: u64) MaterializeKeyBuf {
 pub fn revPathIdxKey(ns_id: u32, backend_id: u32, path_hash64: u64) RevPathKeyBuf {
     var buf: RevPathKeyBuf = undefined;
     writeControlHeader(&buf, ns_id, .rev_path_idx);
+    std.mem.writeInt(u32, buf[6..10], backend_id, .big);
+    std.mem.writeInt(u64, buf[10..18], path_hash64, .big);
+    return buf;
+}
+
+/// CoW shared-physical-object refcount key: `ns_id || 0x01 || 0x0C || backend_id || path_hash64`.
+pub fn cowRefKey(ns_id: u32, backend_id: u32, path_hash64: u64) CowRefKeyBuf {
+    var buf: CowRefKeyBuf = undefined;
+    writeControlHeader(&buf, ns_id, .cow_ref);
     std.mem.writeInt(u32, buf[6..10], backend_id, .big);
     std.mem.writeInt(u64, buf[10..18], path_hash64, .big);
     return buf;

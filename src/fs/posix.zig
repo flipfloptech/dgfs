@@ -19,7 +19,13 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const checksum = @import("../core/checksum.zig");
 const clock = @import("../core/clock.zig");
+const counters = @import("../core/counters.zig");
 const errors = @import("../core/errors.zig");
+
+pub const stats = struct {
+    pub var cow_clones: counters.ShardedCounter = .{};
+    pub var cow_breaks: counters.ShardedCounter = .{};
+};
 const rbac = @import("../core/rbac.zig");
 const keyspace = @import("../meta/keyspace.zig");
 const store_mod = @import("../meta/store.zig");
@@ -85,6 +91,19 @@ pub const OwnedBinding = struct {
     physical_key: []u8,
     desired_path: []u8,
     etag: []u8,
+
+    pub fn view(self: OwnedBinding) keyspace.BackendBinding {
+        return .{
+            .backend_id = self.backend_id,
+            .flags = self.flags,
+            .backend_size = self.backend_size,
+            .backend_mtime_ns = self.backend_mtime_ns,
+            .materialization_gen = self.materialization_gen,
+            .physical_key = self.physical_key,
+            .desired_path = self.desired_path,
+            .etag = self.etag,
+        };
+    }
 
     pub fn deinit(self: OwnedBinding, gpa: Allocator) void {
         gpa.free(self.physical_key);
@@ -847,10 +866,16 @@ pub const PosixFs = struct {
                 if (try self.loadBindingRaw(&tx, dent.child_ino)) |raw_b| {
                     defer self.gpa.free(raw_b);
                     const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
-                    phys_to_unlink = .{
-                        .backend_id = b.backend_id,
-                        .key = self.gpa.dupe(u8, b.physical_key) catch return error.OutOfMemory,
-                    };
+                    const should_unlink = if ((b.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0)
+                        try self.releaseCowRefInTx(&tx, b.backend_id, b.physical_key)
+                    else
+                        true;
+                    if (should_unlink) {
+                        phys_to_unlink = .{
+                            .backend_id = b.backend_id,
+                            .key = self.gpa.dupe(u8, b.physical_key) catch return error.OutOfMemory,
+                        };
+                    }
                     const bk = keyspace.bindingKey(self.ns_id, dent.child_ino);
                     try tx.delete(&bk);
                 }
@@ -1154,6 +1179,9 @@ pub const PosixFs = struct {
 
     pub fn setattr(self: *PosixFs, io: Io, ino: u64, req: SetAttrReq) errors.Error!StatResult {
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
+        if ((req.valid & FATTR_SIZE) != 0) {
+            try self.breakCowIfNeeded(io, ino);
+        }
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{ .pessimistic = true });
@@ -1273,10 +1301,16 @@ pub const PosixFs = struct {
         if (try self.loadBindingRaw(&tx, ino)) |raw_b| {
             defer self.gpa.free(raw_b);
             const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
-            phys_to_unlink = .{
-                .backend_id = b.backend_id,
-                .key = self.gpa.dupe(u8, b.physical_key) catch return error.OutOfMemory,
-            };
+            const should_unlink = if ((b.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0)
+                try self.releaseCowRefInTx(&tx, b.backend_id, b.physical_key)
+            else
+                true;
+            if (should_unlink) {
+                phys_to_unlink = .{
+                    .backend_id = b.backend_id,
+                    .key = self.gpa.dupe(u8, b.physical_key) catch return error.OutOfMemory,
+                };
+            }
             const bk = keyspace.bindingKey(self.ns_id, ino);
             try tx.delete(&bk);
         }
@@ -1339,6 +1373,7 @@ pub const PosixFs = struct {
     pub fn write(self: *PosixFs, io: Io, ino: u64, offset: u64, src: []const u8, kill_suidgid: bool) errors.Error!usize {
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
         if (src.len == 0) return 0;
+        try self.breakCowIfNeeded(io, ino);
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{});
@@ -1413,6 +1448,7 @@ pub const PosixFs = struct {
     pub fn fallocate(self: *PosixFs, io: Io, ino: u64, mode: u32, offset: u64, len: u64) errors.Error!void {
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
         if (len == 0) return error.InvalidArgument;
+        try self.breakCowIfNeeded(io, ino);
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{});
@@ -1594,6 +1630,295 @@ pub const PosixFs = struct {
         return out;
     }
 
+    /// Decrement TiKV CoW refcount for `(backend_id, physical_key)` inside `tx`.
+    /// Returns `true` iff refcount reached 0 and caller should unlink the native object.
+    fn releaseCowRefInTx(self: *PosixFs, tx: *store_mod.Tx, backend_id: u32, physical_key: []const u8) errors.Error!bool {
+        const ck = keyspace.cowRefKey(self.ns_id, backend_id, checksum.hash64(physical_key));
+        const raw = (try tx.get(self.gpa, &ck)) orelse return true;
+        defer self.gpa.free(raw);
+        if (raw.len != 8) return true;
+        const cur = std.mem.readInt(u64, raw[0..8], .little);
+        if (cur <= 1) {
+            try tx.delete(&ck);
+            return true;
+        }
+        try tx.put(&ck, &intToLe(u64, cur - 1));
+        return false;
+    }
+
+    /// Break CoW sharing before mutating `ino` (`write`, `truncate`, `fallocate`):
+    /// streams the shared native file/object to a private native key (preserving
+    /// 100% native readability for both clones!), clears `BINDING_FLAG_COW_SHARED`,
+    /// and decrements the shared physical refcount atomically in TiKV.
+    pub fn breakCowIfNeeded(self: *PosixFs, io: Io, ino: u64) errors.Error!void {
+        const b_opt = try self.getBindingOwned(io, self.gpa, ino);
+        if (b_opt == null) return;
+        defer b_opt.?.deinit(self.gpa);
+        const b = b_opt.?;
+        if ((b.flags & keyspace.BINDING_FLAG_COW_SHARED) == 0) return;
+
+        const be = self.findBackendById(b.backend_id) orelse return error.BackendTemporarilyUnavailable;
+        const st = try self.getattr(io, ino);
+
+        // Choose clean private native key: prefer `desired_path` when distinct from shared `physical_key`.
+        const priv_key = if (b.desired_path.len > 0 and !std.mem.eql(u8, b.desired_path, b.physical_key))
+            self.gpa.dupe(u8, b.desired_path) catch return error.OutOfMemory
+        else
+            std.fmt.allocPrint(self.gpa, "{s}.cow-{x}", .{ b.physical_key, ino }) catch return error.OutOfMemory;
+        defer self.gpa.free(priv_key);
+
+        // Materialize private native copy in bounded 256 KiB chunks (zero whole-file RAM!).
+        try be.driver.createNative(io, priv_key, st.rec.mode & 0o777);
+        errdefer be.driver.unlinkNative(io, priv_key) catch {};
+
+        if (st.rec.size > 0) {
+            const csz: usize = @intCast(@min(st.rec.size, 256 * 1024));
+            const buf = self.gpa.alloc(u8, csz) catch return error.OutOfMemory;
+            defer self.gpa.free(buf);
+            var off: u64 = 0;
+            while (off < st.rec.size) {
+                const want: usize = @intCast(@min(@as(u64, buf.len), st.rec.size - off));
+                const got = try be.driver.readRange(io, b.physical_key, off, buf[0..want]);
+                if (got == 0) break;
+                _ = try be.driver.writeRange(io, priv_key, off, buf[0..got]);
+                off += got;
+            }
+        }
+        be.driver.fsyncNative(io, priv_key) catch {};
+
+        // Atomically re-point `ino` to `priv_key`, clear COW_SHARED, and release old refcount!
+        var tx = try self.store.begin(io, .{ .pessimistic = true });
+        errdefer tx.deinit();
+        const bk = keyspace.bindingKey(self.ns_id, ino);
+        const ck = keyspace.cowRefKey(self.ns_id, b.backend_id, checksum.hash64(b.physical_key));
+        try tx.lockKeys(self.gpa, &.{ &bk, &ck });
+
+        const fresh_raw = (try self.loadBindingRaw(&tx, ino)) orelse return error.StaleHandle;
+        defer self.gpa.free(fresh_raw);
+        var fresh_b = keyspace.BackendBinding.decode(fresh_raw) catch return error.Corrupt;
+        if ((fresh_b.flags & keyspace.BINDING_FLAG_COW_SHARED) == 0) {
+            // Concurrent writer already broke CoW on this inode.
+            tx.deinit();
+            be.driver.unlinkNative(io, priv_key) catch {};
+            return;
+        }
+
+        const old_phys = self.gpa.dupe(u8, fresh_b.physical_key) catch return error.OutOfMemory;
+        defer self.gpa.free(old_phys);
+        const reap_old = try self.releaseCowRefInTx(&tx, fresh_b.backend_id, old_phys);
+
+        fresh_b.flags &= ~keyspace.BINDING_FLAG_COW_SHARED;
+        fresh_b.physical_key = priv_key;
+        fresh_b.backend_size = st.rec.size;
+        fresh_b.backend_mtime_ns = nowNs();
+        try self.saveBindingInTx(&tx, ino, fresh_b);
+        _ = try tx.commit();
+
+        if (reap_old) {
+            be.driver.unlinkNative(io, old_phys) catch {};
+        }
+        stats.cow_breaks.inc();
+    }
+
+    /// Instant O(1) Copy-on-Write Clone (`charter §7.4`):
+    ///   - Same-backend clean regular file: shares `physical_key` via TiKV `cowRefKey`
+    ///     with `BINDING_FLAG_COW_SHARED` (zero data bytes copied — instant even on
+    ///     100 GiB S3 checkpoints!).
+    ///   - Dirty-overlay or cross-backend source: gracefully falls back to streaming
+    ///     byte copy so `dgfs clone` / Web UI Clone always succeeds across backends.
+    pub fn cloneFile(
+        self: *PosixFs,
+        io: Io,
+        ctx: CallerCtx,
+        src_ino: u64,
+        dst_parent_ino: u64,
+        dst_name: []const u8,
+    ) errors.Error!StatResult {
+        if (dst_name.len == 0 or dst_name.len > keyspace.MAX_NAME_LEN) return error.NameTooLong;
+        const ppath = try self.getDirPath(io, dst_parent_ino);
+        defer self.gpa.free(ppath);
+        const full_dst = try self.joinPath(ppath, dst_name);
+        defer self.gpa.free(full_dst);
+        const route = self.routePath(full_dst);
+        const dst_be_id: u32 = if (route) |r| r.backend_id else 0;
+        try self.checkMountPerm(rbac.PERM_MOUNT_RW, full_dst, if (dst_be_id > 0) dst_be_id else null);
+
+        const src_st = try self.getattr(io, src_ino);
+        if ((src_st.rec.mode & linux.S.IFMT) != linux.S.IFREG) return error.IsDir;
+
+        const src_b_opt = try self.getBindingOwned(io, self.gpa, src_ino);
+        defer if (src_b_opt) |b| b.deinit(self.gpa);
+
+        // Fast-path O(1) CoW when source is clean and destination routes to the SAME backend!
+        if (src_b_opt) |sb| {
+            const is_dirty = (sb.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0;
+            if (!is_dirty and route != null and route.?.backend_id == sb.backend_id and route.?.rel_path.len > 0) {
+                const now = nowNs();
+                var tx = try self.store.begin(io, .{ .pessimistic = true });
+                errdefer tx.deinit();
+
+                const pk = keyspace.inodeKey(self.ns_id, dst_parent_ino);
+                const sk = keyspace.bindingKey(self.ns_id, src_ino);
+                const ck = keyspace.cowRefKey(self.ns_id, sb.backend_id, checksum.hash64(sb.physical_key));
+                try tx.lockKeys(self.gpa, &.{ &pk, &sk, &ck });
+
+                var parent = try self.loadInode(&tx, dst_parent_ino);
+                if ((parent.mode & linux.S.IFMT) != linux.S.IFDIR) return error.NotDir;
+                if ((parent.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
+                if ((try self.findDentry(&tx, dst_parent_ino, dst_name)) != null) return error.PathAlreadyExists;
+
+                // Bump shared physical object refcount (initial 2 for src+dst, else cur+1).
+                const cur_ref: u64 = if (try tx.get(self.gpa, &ck)) |raw_r| blk: {
+                    defer self.gpa.free(raw_r);
+                    break :blk if (raw_r.len == 8) std.mem.readInt(u64, raw_r[0..8], .little) else 1;
+                } else 1;
+                try tx.put(&ck, &intToLe(u64, cur_ref + 1));
+
+                // Mark source binding COW_SHARED as well.
+                var upd_src = sb.view();
+                upd_src.flags |= keyspace.BINDING_FLAG_COW_SHARED;
+                try self.saveBindingInTx(&tx, src_ino, upd_src);
+
+                const dst_ino = self.mintChildIno(dst_parent_ino, parent.dir_depth, false);
+                const eff_gid = if ((parent.mode & linux.S.ISGID) != 0) parent.gid else ctx.gid;
+                const eff_proj = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) parent.projid else 0;
+                try self.quotaMgr().checkAndChargeInTx(&tx, ctx.uid, eff_gid, eff_proj, ctx.uid, @intCast(src_st.rec.size), 1);
+
+                const dst_rec: keyspace.InodeRecord = .{
+                    .dir_depth = parent.dir_depth +| 1,
+                    .mode = linux.S.IFREG | (src_st.rec.mode & 0o777),
+                    .uid = ctx.uid,
+                    .gid = eff_gid,
+                    .nlink = 1,
+                    .flags = if ((parent.flags & keyspace.INODE_FLAG_PROJINHERIT) != 0) keyspace.INODE_FLAG_PROJINHERIT else 0,
+                    .projid = eff_proj,
+                    .backend_id = sb.backend_id,
+                    .size = src_st.rec.size,
+                    .alloc_bytes = src_st.rec.alloc_bytes,
+                    .atime_ns = now,
+                    .mtime_ns = now,
+                    .ctime_ns = now,
+                    .btime_ns = now,
+                    .generation = 1,
+                };
+                try self.saveInode(&tx, dst_ino, dst_rec);
+                try self.saveBindingInTx(&tx, dst_ino, .{
+                    .backend_id = sb.backend_id,
+                    .flags = keyspace.BINDING_FLAG_COW_SHARED,
+                    .backend_size = sb.backend_size,
+                    .backend_mtime_ns = sb.backend_mtime_ns,
+                    .materialization_gen = 1,
+                    .physical_key = sb.physical_key,
+                    .desired_path = route.?.rel_path,
+                    .etag = sb.etag,
+                });
+                try self.insertDentry(&tx, dst_parent_ino, dst_name, dst_ino, linux.DT.REG);
+
+                parent.dir_epoch += 1;
+                parent.mtime_ns = now;
+                parent.ctime_ns = now;
+                try self.saveInode(&tx, dst_parent_ino, parent);
+                _ = try tx.commit();
+
+                stats.cow_clones.inc();
+                return .{ .ino = dst_ino, .rec = dst_rec };
+            }
+        }
+
+        // Fallback: streaming byte copy (handles dirty-overlay or cross-backend clone!).
+        const created = try self.create(io, ctx, dst_parent_ino, dst_name, src_st.rec.mode & 0o777, 0);
+        if (src_st.rec.size > 0) {
+            const csz: usize = @intCast(@min(src_st.rec.size, 256 * 1024));
+            const buf = self.gpa.alloc(u8, csz) catch return error.OutOfMemory;
+            defer self.gpa.free(buf);
+            var off: u64 = 0;
+            while (off < src_st.rec.size) {
+                const want: usize = @intCast(@min(@as(u64, buf.len), src_st.rec.size - off));
+                const got = try self.read(io, src_ino, off, buf[0..want]);
+                if (got == 0) break;
+                _ = try self.write(io, created.ino, off, buf[0..got], false);
+                off += got;
+            }
+        }
+        return self.getattr(io, created.ino);
+    }
+
+    /// Opportunistic O(1) CoW fast-path for whole-file `FUSE_COPY_FILE_RANGE`
+    /// onto an empty file on the same backend. Returns `copied_bytes` if CoW
+    /// succeeded, or `null` to fall through to normal byte-range streaming.
+    pub fn tryCowCopyFileRange(self: *PosixFs, io: Io, src_ino: u64, dst_ino: u64, off_in: u64, off_out: u64, len: u64) errors.Error!?u64 {
+        if (src_ino == dst_ino or off_in != 0 or off_out != 0) return null;
+        const src_st = try self.getattr(io, src_ino);
+        const dst_st = try self.getattr(io, dst_ino);
+        if (src_st.rec.size == 0 or dst_st.rec.size != 0 or len < src_st.rec.size) return null;
+
+        const sb_opt = try self.getBindingOwned(io, self.gpa, src_ino);
+        if (sb_opt == null) return null;
+        defer sb_opt.?.deinit(self.gpa);
+        const sb = sb_opt.?;
+
+        const db_opt = try self.getBindingOwned(io, self.gpa, dst_ino);
+        if (db_opt == null) return null;
+        defer db_opt.?.deinit(self.gpa);
+        const db = db_opt.?;
+
+        if (sb.backend_id != db.backend_id) return null;
+        if ((sb.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0) return null;
+        if ((db.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_COW_SHARED)) != 0) return null;
+
+        const now = nowNs();
+        var tx = try self.store.begin(io, .{ .pessimistic = true });
+        errdefer tx.deinit();
+
+        const ik_d = keyspace.inodeKey(self.ns_id, dst_ino);
+        const bk_s = keyspace.bindingKey(self.ns_id, src_ino);
+        const bk_d = keyspace.bindingKey(self.ns_id, dst_ino);
+        const ck = keyspace.cowRefKey(self.ns_id, sb.backend_id, checksum.hash64(sb.physical_key));
+        try tx.lockKeys(self.gpa, &.{ &ik_d, &bk_s, &bk_d, &ck });
+
+        var drec = try self.loadInode(&tx, dst_ino);
+        if (drec.size != 0) return null;
+        try self.quotaMgr().checkAndChargeInTx(&tx, drec.uid, drec.gid, drec.projid, drec.uid, @intCast(src_st.rec.size), 0);
+
+        const cur_ref: u64 = if (try tx.get(self.gpa, &ck)) |raw_r| blk: {
+            defer self.gpa.free(raw_r);
+            break :blk if (raw_r.len == 8) std.mem.readInt(u64, raw_r[0..8], .little) else 1;
+        } else 1;
+        try tx.put(&ck, &intToLe(u64, cur_ref + 1));
+
+        var upd_src = sb.view();
+        upd_src.flags |= keyspace.BINDING_FLAG_COW_SHARED;
+        try self.saveBindingInTx(&tx, src_ino, upd_src);
+
+        try self.saveBindingInTx(&tx, dst_ino, .{
+            .backend_id = sb.backend_id,
+            .flags = keyspace.BINDING_FLAG_COW_SHARED,
+            .backend_size = sb.backend_size,
+            .backend_mtime_ns = sb.backend_mtime_ns,
+            .materialization_gen = 1,
+            .physical_key = sb.physical_key,
+            .desired_path = db.desired_path,
+            .etag = sb.etag,
+        });
+
+        drec.size = src_st.rec.size;
+        drec.alloc_bytes = src_st.rec.alloc_bytes;
+        drec.size_epoch += 1;
+        drec.mtime_ns = now;
+        drec.ctime_ns = now;
+        try self.saveInode(&tx, dst_ino, drec);
+        _ = try tx.commit();
+
+        // Remove empty pre-created native target placeholder (now sharing `sb.physical_key`!).
+        if (!std.mem.eql(u8, db.physical_key, sb.physical_key)) {
+            if (self.findBackendById(db.backend_id)) |be| {
+                be.driver.unlinkNative(io, db.physical_key) catch {};
+            }
+        }
+        stats.cow_clones.inc();
+        return src_st.rec.size;
+    }
+
     pub fn backendMetaById(self: *const PosixFs, backend_id: u32) ?*const backend_mod.OwnedBackendConfig {
         const entry = self.findBackendById(backend_id) orelse return null;
         return &entry.config;
@@ -1744,4 +2069,71 @@ test "PosixFs: federated Local + Mounted-NFS native data-in-place, open-unlinked
     const ro_st = try fs_ro.lookup(io, d_nfs.ino, "shared.dat");
     try testing.expectEqual(f2.ino, ro_st.ino);
     try testing.expectError(error.PermissionDenied, fs_ro.create(io, ctx, d_nfs.ino, "forbidden.txt", 0o644, 0));
+}
+
+test "PosixFs: instant O(1) CoW clone, safe unlink of original, and CoW-break isolation on write" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const root_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x71));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, root_kp.public_key.toBytes());
+    try cp.initCluster(io, root_kp, &.{}, now);
+    try cp.addBackend(io, root_kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "local",
+        .mount_prefix = "/local",
+        .target = root_abs,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+    var fs = try PosixFs.init(gpa, kv.metaStore(), 1, 0xC0F0001, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
+    try fs.attachBackend(bes.items[0], mb.backend());
+
+    const ctx: CallerCtx = .{ .uid = 1000, .gid = 1000, .pid = 1 };
+    const d = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const orig = try fs.create(io, ctx, d.ino, "ckpt.bin", 0o644, 0);
+    _ = try fs.write(io, orig.ino, 0, "hello-cow-world!", false);
+
+    // 1. Instant O(1) CoW clone -> zero physical bytes duplicated!
+    const clone1 = try fs.cloneFile(io, ctx, orig.ino, d.ino, "ckpt-copy1.bin");
+    try testing.expectEqual(@as(u64, 16), clone1.rec.size);
+    const b1 = (try fs.getBindingOwned(io, gpa, clone1.ino)).?;
+    defer b1.deinit(gpa);
+    try testing.expect((b1.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0);
+    try testing.expectEqualStrings("ckpt.bin", b1.physical_key);
+    try testing.expectEqualStrings("ckpt-copy1.bin", b1.desired_path);
+
+    // 2. Unlink original -> shared physical file MUST survive for clone1!
+    try fs.unlink(io, d.ino, "ckpt.bin");
+    var rbuf: [32]u8 = undefined;
+    const n1 = try fs.read(io, clone1.ino, 0, &rbuf);
+    try testing.expectEqualStrings("hello-cow-world!", rbuf[0..n1]);
+
+    // 3. Second CoW clone + write mutation triggers CoW break -> sibling untouched!
+    const clone2 = try fs.cloneFile(io, ctx, clone1.ino, d.ino, "ckpt-copy2.bin");
+    _ = try fs.write(io, clone2.ino, 0, "MUTATED", false);
+
+    const n_c1 = try fs.read(io, clone1.ino, 0, &rbuf);
+    try testing.expectEqualStrings("hello-cow-world!", rbuf[0..n_c1]);
+    const n_c2 = try fs.read(io, clone2.ino, 0, &rbuf);
+    try testing.expectEqualStrings("MUTATEDow-world!", rbuf[0..n_c2]);
+
+    // Verify clone2 now owns its own private native key (`ckpt-copy2.bin`)!
+    const b2 = (try fs.getBindingOwned(io, gpa, clone2.ino)).?;
+    defer b2.deinit(gpa);
+    try testing.expect((b2.flags & keyspace.BINDING_FLAG_COW_SHARED) == 0);
+    try testing.expectEqualStrings("ckpt-copy2.bin", b2.physical_key);
 }

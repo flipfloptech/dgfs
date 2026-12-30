@@ -1,0 +1,32 @@
+[Unit]
+Description=dgfs — Distributed Global File System Mount (%i)
+Documentation=https://github.com/dgfs/dgfs
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/dgfs/%i.env
+ExecStartPre=/bin/mkdir -p ${DGFS_MOUNTPOINT}
+ExecStart=/usr/local/bin/dgfs mount \
+    --pd ${DGFS_PD} \
+    --ns ${DGFS_NS} \
+    --cluster-pubkey ${DGFS_CLUSTER_PUBKEY} \
+    --principal-id ${DGFS_PRINCIPAL_ID} \
+    ${DGFS_EXTRA_ARGS} \
+    ${DGFS_MOUNTPOINT}
+ExecStop=/bin/kill -TERM $MAINPID
+ExecStopPost=-/usr/bin/fusermount3 -u ${DGFS_MOUNTPOINT}
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+
+# Process Hardening (Philosophy #4 — Secure)
+LimitNOFILE=1048576
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -34,6 +34,7 @@ const peer_mod = @import("../coherence/peer.zig");
 const wal_mod = @import("../data/wal.zig");
 const materializer_mod = @import("../data/materializer.zig");
 const reconcile_mod = @import("../data/reconcile.zig");
+const watcher_mod = @import("../data/watcher.zig");
 const posix_fs = @import("../fs/posix.zig");
 const quota_mod = @import("../fs/quota.zig");
 const fsck_mod = @import("../fs/fsck.zig");
@@ -419,6 +420,8 @@ pub const WebServer = struct {
             self.handleFsRename(stream, req, initial_body, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/fs/copy") and req.method == .POST) {
             self.handleFsCopy(stream, req, initial_body, session);
+        } else if (std.mem.eql(u8, req.path, "/api/v1/fs/clone") and req.method == .POST) {
+            self.handleFsClone(stream, req, initial_body, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/fs/symlink") and req.method == .POST) {
             self.handleFsSymlink(stream, req, initial_body, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/fs/link") and req.method == .POST) {
@@ -613,9 +616,13 @@ pub const WebServer = struct {
             tw_tikv,
         }) catch return error.OutOfMemory;
 
-        w.print("\"identity\":{{\"auto_discovered\":{d},\"mismatches\":{d}}},", .{
+        w.print("\"identity\":{{\"auto_discovered\":{d},\"mismatches\":{d}}},\"cow\":{{\"clones\":{d},\"breaks\":{d}}},\"watcher\":{{\"inotify_events\":{d},\"sweeps\":{d}}},", .{
             identity_mod.stats.backend_auto_discovered.load(),
             identity_mod.stats.backend_identity_mismatches.load(),
+            posix_fs.stats.cow_clones.load(),
+            posix_fs.stats.cow_breaks.load(),
+            watcher_mod.stats.watch_inotify_events.load(),
+            watcher_mod.stats.watch_sweeps.load(),
         }) catch return error.OutOfMemory;
 
         w.print("\"webui\":{{\"requests\":{d},\"sse_clients\":{d},\"upload_bytes\":{d},\"download_bytes\":{d},\"auth_failures\":{d},\"posix_denials\":{d},\"shed_throttles\":{d},\"mem_bytes\":{d},\"mem_cap_bytes\":{d},\"tls\":{},\"tls_handshakes_ok\":{d},\"tls_handshakes_failed\":{d}}},", .{
@@ -1353,6 +1360,65 @@ pub const WebServer = struct {
         http.sendJson(stream, self.io, "200 OK", "", "{\"ok\":true}");
     }
 
+    fn handleFsClone(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
+        const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        defer self.gpa.free(body);
+        const Req = struct { from: []const u8, to: []const u8 };
+        const parsed = std.json.parseFromSlice(Req, self.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "invalid JSON");
+            return;
+        };
+        defer parsed.deinit();
+
+        const cfrom = http.canonicalizePath(self.gpa, parsed.value.from) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        defer self.gpa.free(cfrom);
+        const cto = http.canonicalizePath(self.gpa, parsed.value.to) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        defer self.gpa.free(cto);
+
+        const src_st = self.resolveWithTraverse(cfrom, session) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        if ((src_st.rec.mode & linux.S.IFMT) != linux.S.IFREG) {
+            http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "CoW clone only supports regular files");
+            return;
+        }
+        auth_mod.checkPosixAccess(src_st.rec, session, auth_mod.ACCESS_READ) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+
+        const dst_split = splitParentAndName(cto) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        const dst_parent = self.resolveWithTraverse(dst_split.parent, session) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        auth_mod.checkPosixAccess(dst_parent.rec, session, auth_mod.ACCESS_WRITE | auth_mod.ACCESS_EXEC) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+
+        const cloned = self.fs.cloneFile(self.io, .{ .uid = session.uid, .gid = session.gid, .pid = 0 }, src_st.ino, dst_parent.ino, dst_split.name) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        var rbuf: [160]u8 = undefined;
+        const resp = std.fmt.bufPrint(&rbuf, "{{\"ok\":true,\"ino\":{d},\"size\":{d}}}", .{ cloned.ino, cloned.rec.size }) catch return;
+        http.sendJson(stream, self.io, "200 OK", "", resp);
+    }
+
     fn handleFsCopy(self: *WebServer, stream: *http.Transport, req: http.RequestHead, initial_body: []const u8, session: auth_mod.Session) void {
         const body = self.readSmallBody(stream, initial_body, req.content_length) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
@@ -1893,6 +1959,29 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     try testing.expect(std.mem.indexOf(u8, ls, "\"name\":\"alice.txt\"") != null);
     try testing.expect(std.mem.indexOf(u8, ls, "\"backend_name\":\"local-nvme\"") != null);
 
+    // 7b. Alice performs an instant O(1) CoW clone via POST /api/v1/fs/clone,
+    //     and CANNOT clone uid-1000's 0600 file!
+    const clones_before = posix_fs.stats.cow_clones.load();
+    const clone_body = "{\"from\":\"/local/alice.txt\",\"to\":\"/local/alice-clone.txt\"}";
+    const clone_req = try std.fmt.allocPrint(gpa, "POST /api/v1/fs/clone HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice-user-token-999999\r\nContent-Length: {d}\r\n\r\n{s}", .{ clone_body.len, clone_body });
+    defer gpa.free(clone_req);
+    const cl_ok = try httpCall(gpa, io, srv.listen_addr_str, clone_req);
+    defer gpa.free(cl_ok);
+    try testing.expect(std.mem.indexOf(u8, cl_ok, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, cl_ok, "\"ok\":true") != null);
+    try testing.expectEqual(clones_before + 1, posix_fs.stats.cow_clones.load());
+
+    const dl_cl = try httpCall(gpa, io, srv.listen_addr_str, "GET /api/v1/fs/download?path=%2Flocal%2Falice-clone.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice-user-token-999999\r\n\r\n");
+    defer gpa.free(dl_cl);
+    try testing.expect(std.mem.endsWith(u8, dl_cl, "0123456789ABCDEF"));
+
+    const deny_clone_body = "{\"from\":\"/local/root-secret.txt\",\"to\":\"/local/stolen.txt\"}";
+    const deny_clone_req = try std.fmt.allocPrint(gpa, "POST /api/v1/fs/clone HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice-user-token-999999\r\nContent-Length: {d}\r\n\r\n{s}", .{ deny_clone_body.len, deny_clone_body });
+    defer gpa.free(deny_clone_req);
+    const cl_deny = try httpCall(gpa, io, srv.listen_addr_str, deny_clone_req);
+    defer gpa.free(cl_deny);
+    try testing.expect(std.mem.indexOf(u8, cl_deny, "403 Forbidden") != null);
+
     // 8. Admin token can read /api/v1/stats and uid-1000's 0600 file!
     const admin_req = try std.fmt.allocPrint(gpa, "GET /api/v1/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{auth.primaryBootstrapToken()});
     defer gpa.free(admin_req);
@@ -1900,6 +1989,7 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     defer gpa.free(st_resp);
     try testing.expect(std.mem.indexOf(u8, st_resp, "200 OK") != null);
     try testing.expect(std.mem.indexOf(u8, st_resp, "\"local-nvme\"") != null);
+    try testing.expect(std.mem.indexOf(u8, st_resp, "\"cow\":{\"clones\":") != null);
 
     // 9. Native Pure-Zig TLS 1.3 HTTPS server test (`tls_mode = .auto`) via real Zig std.crypto.tls.Client!
     const https_srv = try WebServer.start(gpa, io, fs, auth, null, .{

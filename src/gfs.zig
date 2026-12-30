@@ -16,6 +16,7 @@ pub const data = @import("data/data.zig");
 pub const fs = @import("fs/fs.zig");
 pub const fuse = @import("fuse/fuse.zig");
 pub const webui = @import("webui/webui.zig");
+pub const sdk = @import("sdk/c_api.zig");
 
 test {
     _ = core;
@@ -32,4 +33,5 @@ test {
     _ = fs;
     _ = fuse;
     _ = webui;
+    _ = sdk;
 }

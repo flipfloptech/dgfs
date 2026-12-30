@@ -554,6 +554,11 @@ fn dispatchOpInner(
                 try c.acquireToken(io, in_hdr.nodeid, .dr, .{ .start = cfr.off_in, .end = cfr.off_in +| cfr.len });
                 try c.acquireToken(io, cfr.nodeid_out, .dw, .{ .start = cfr.off_out, .end = cfr.off_out +| cfr.len });
             }
+            // Instant O(1) CoW fast-path for whole-file clone onto an empty file on the same backend!
+            if (try fs.tryCowCopyFileRange(io, in_hdr.nodeid, cfr.nodeid_out, cfr.off_in, cfr.off_out, cfr.len)) |cow_bytes| {
+                const out: abi.fuse_write_out = .{ .size = @intCast(@min(cow_bytes, std.math.maxInt(u32))), .padding = 0 };
+                break :blk writeReplyStruct(reply_payload, out);
+            }
             const chunk_cap: usize = @intCast(@min(cfr.len, 256 * 1024));
             const buf = gpa.alloc(u8, chunk_cap) catch break :blk error.OutOfMemory;
             defer gpa.free(buf);

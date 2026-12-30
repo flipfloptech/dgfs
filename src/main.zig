@@ -78,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, verb, "fsck")) break :blk cmdFsck(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "status")) break :blk cmdStatus(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "bench")) break :blk cmdBench(gpa, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "clone")) break :blk cmdClone(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, init.environ_map, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "materialize")) break :blk cmdMaterialize(gpa, io, init.environ_map, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
@@ -607,6 +608,18 @@ fn fsReadWalBridge(ctx: *anyopaque, io: std.Io, wal_node_id: u64, wal_data_offse
     return fs.readWalExtent(io, wal_node_id, wal_data_offset, dst);
 }
 
+const WatcherInvalCtx = struct {
+    coherence: *gfs.coherence.CoherenceNode,
+    io: std.Io,
+};
+
+fn watcherInvalBridge(ctx: *anyopaque, ino: u64) void {
+    const wc: *WatcherInvalCtx = @ptrCast(@alignCast(ctx));
+    wc.coherence.acquireToken(wc.io, ino, .mx, .whole_file) catch {};
+    wc.coherence.acquireToken(wc.io, ino, .dw, .whole_file) catch {};
+    wc.coherence.invalidateLocal(ino);
+}
+
 fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     const pd = getFlag(args, "--pd") orelse {
         try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>] [--ro] <mountpoint>\n");
@@ -746,6 +759,17 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }, env);
     if (local_wal != null) try mat.startBackground(io);
     defer mat.stopBackground();
+
+    // Start real-time Linux inotify external drift watcher (plus optional periodic sweep via GFS_WATCH_INTERVAL_MS).
+    var watcher_inval: WatcherInvalCtx = undefined;
+    var ext_watcher = gfs.data.ExternalWatcher.init(gpa, io, fs, env);
+    if (coherence_node) |c| {
+        watcher_inval = .{ .coherence = c, .io = io };
+        ext_watcher.inval_ctx = &watcher_inval;
+        ext_watcher.inval_fn = watcherInvalBridge;
+    }
+    try ext_watcher.start();
+    defer ext_watcher.stop();
 
     const session = try gfs.fuse.FuseSession.mount(gpa, io, fs, .{
         .mountpoint = mountpoint,
@@ -1118,6 +1142,45 @@ fn cmdBench(gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Wr
     try stdout.print("  Seq Read:        {d:>7} MiB/s  ({d} MiB in {d} ms)\n", .{ read_mbs, size_mb, dt_r_ns / std.time.ns_per_ms });
 }
 
+fn cmdClone(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs clone --pd <ip:port> --cluster-pubkey <hex> [--ns <id>] [--principal-id <id>] <src_path> <dst_path>\n");
+        return error.InvalidArgument;
+    };
+    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
+    const root_pk = try hexDecode32(pk_hex);
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    const principal_id: u64 = if (getFlag(args, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    if (args.len < 2) return error.InvalidArgument;
+    const src_path = args[args.len - 2];
+    const dst_path = args[args.len - 1];
+    if (src_path.len == 0 or src_path[0] != '/' or dst_path.len == 0 or dst_path[0] != '/') return error.InvalidArgument;
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+    const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+    defer bes.deinit(gpa);
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, pol);
+    defer fs.deinit();
+    var map_overrides = try parseMapOverrides(gpa, args);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, true, stderr);
+
+    const src_st = try fs.resolvePath(io, src_path);
+    const slash = std.mem.lastIndexOfScalar(u8, dst_path, '/') orelse return error.InvalidArgument;
+    const dst_dir = if (slash == 0) "/" else dst_path[0..slash];
+    const dst_name = dst_path[slash + 1 ..];
+    const dst_parent = try fs.resolvePath(io, dst_dir);
+
+    const t0 = gfs.core.clock.monotonicNs();
+    const res = try fs.cloneFile(io, .{ .uid = 0, .gid = 0, .pid = 0 }, src_st.ino, dst_parent.ino, dst_name);
+    const dt_us = (gfs.core.clock.monotonicNs() -| t0) / 1000;
+    try stdout.print("Cloned {s} -> {s} (ino={d}, size={d} B, {d} us)\n", .{ src_path, dst_path, res.ino, res.rec.size, dt_us });
+}
+
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS/SMB + S3/RustFS)
@@ -1130,6 +1193,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
         \\  dgfs fsck    --pd <ip:port> --cluster-pubkey <hex> [--repair]
         \\  dgfs status  --pd <ip:port> --cluster-pubkey <hex> [--ns <id>]
+        \\  dgfs clone   --pd <ip:port> --cluster-pubkey <hex> [--ns <id>] <src_path> <dst_path>
         \\  dgfs bench   <mounted-dir> [--files <N>] [--size-mb <M>]
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
         \\               [--map <id|name>=<local_path>] [--peer-listen <ip:port> --member-key <0600-keyfile>]

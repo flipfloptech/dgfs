@@ -4,6 +4,7 @@ pub const control = @import("control.zig");
 pub const posix = @import("posix.zig");
 pub const quota = @import("quota.zig");
 pub const fsck = @import("fsck.zig");
+pub const cow_model = @import("cow_model.zig");
 
 pub const ControlPlane = control.ControlPlane;
 pub const PosixFs = posix.PosixFs;
@@ -15,4 +16,5 @@ test {
     _ = posix;
     _ = quota;
     _ = fsck;
+    _ = cow_model;
 }

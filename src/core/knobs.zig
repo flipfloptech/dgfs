@@ -66,9 +66,10 @@ pub const registry = [_]Knob{
     .{ .key = "GFS_FUSE_SAME_LANE_DISPATCH", .kind = .bool, .default = "1", .class = .ab_lever, .doc = "Dispatch spawns from a lane onto the same lane by default. A/B lever: 0 forces round-robin." },
     .{ .key = "GFS_TEST_EXEC_DROP_WAKE", .kind = .bool, .default = "0", .class = .test_seam, .doc = "Test seam: drop the first cross-thread lane wake to prove the 100 ms backstop rescue." },
 
-    // ---- Local NVMe WAL & async S3 materializer (read by main.zig, data/materializer.zig) ----
+    // ---- Local NVMe WAL, async S3 materializer & external drift watcher (read by main.zig, data/) ----
     .{ .key = "GFS_WAL_DIR", .kind = .str, .default = "-", .class = .config, .doc = "Optional local NVMe WAL directory for sub-ms S3 random write durability." },
     .{ .key = "GFS_MATERIALIZE_INTERVAL_MS", .kind = .{ .int = .{ .lo = 100, .hi = MS_MAX } }, .default = "5000", .class = .config, .doc = "Background S3 UploadPartCopy materializer sweep interval in milliseconds." },
+    .{ .key = "GFS_WATCH_INTERVAL_MS", .kind = .{ .int = .{ .lo = 0, .hi = MS_MAX } }, .default = "0", .class = .config, .doc = "Optional periodic remote backend reconciliation sweep interval in ms (0 = local inotify event-driven only)." },
 
     // ---- Embedded Web Management UI & File Manager (read by main.zig, webui/server.zig) ----
     .{ .key = "GFS_WEBUI", .kind = .bool, .default = "0", .class = .switch_, .doc = "Enable opt-in embedded Web Management Console & POSIX File Manager (zero-cost when 0)." },
