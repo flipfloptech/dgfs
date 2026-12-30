@@ -99,6 +99,14 @@ pub const LockUnlockOwnerWire = extern struct {
     reserved: [7]u8,
 };
 
+pub const WalReadReqWire = extern struct {
+    wal_data_offset_le: [8]u8,
+    len_le: [4]u8,
+    reserved: [4]u8,
+};
+
+pub const WalReadFn = *const fn (ctx: *anyopaque, wal_data_offset: u64, dst: []u8) errors.Error!usize;
+
 comptime {
     std.debug.assert(@sizeOf(TokenReqWire) == 32);
     std.debug.assert(@sizeOf(TokenGrantWire) == 8);
@@ -107,6 +115,7 @@ comptime {
     std.debug.assert(@sizeOf(LockReplyWire) == 32);
     std.debug.assert(@sizeOf(LockCancelWire) == 8);
     std.debug.assert(@sizeOf(LockUnlockOwnerWire) == 24);
+    std.debug.assert(@sizeOf(WalReadReqWire) == 16);
 }
 
 const ERR_OK: u32 = 0;
@@ -298,6 +307,11 @@ pub const CoherenceNode = struct {
     inval_ctx: ?*anyopaque = null,
     inval_fn: ?tokens.InvalidateFn = null,
 
+    /// Optional callback wired to `LocalWal` so remote peers can read unmaterialized WAL extents!
+    wal_mu: Io.Mutex = .init,
+    wal_ctx: ?*anyopaque = null,
+    wal_fn: ?WalReadFn = null,
+
     next_req_id: std.atomic.Value(u64) = .init(1),
 
     pub fn init(
@@ -421,6 +435,52 @@ pub const CoherenceNode = struct {
         self.inval_ctx = null;
         self.inval_fn = null;
         self.inval_mu.unlock(self.io);
+    }
+
+    pub fn setWalReadCallback(self: *CoherenceNode, ctx: *anyopaque, cb: WalReadFn) void {
+        self.wal_mu.lockUncancelable(self.io);
+        self.wal_ctx = ctx;
+        self.wal_fn = cb;
+        self.wal_mu.unlock(self.io);
+    }
+
+    pub fn clearWalReadCallback(self: *CoherenceNode) void {
+        self.wal_mu.lockUncancelable(self.io);
+        self.wal_ctx = null;
+        self.wal_fn = null;
+        self.wal_mu.unlock(self.io);
+    }
+
+    /// Fetch unmaterialized WAL extent bytes from a remote peer over encrypted `PeerConn`!
+    /// Automatically chunks requests to stay strictly below `wire.MAX_FRAME_PAYLOAD`.
+    pub fn readPeerWal(self: *CoherenceNode, io: Io, target_member_id: u64, wal_data_offset: u64, dst: []u8) errors.Error!usize {
+        if (dst.len == 0) return 0;
+        if (target_member_id == self.member_id) {
+            self.wal_mu.lockUncancelable(io);
+            const wctx = self.wal_ctx;
+            const wfn = self.wal_fn;
+            self.wal_mu.unlock(io);
+            if (wfn) |cb| return cb(wctx.?, wal_data_offset, dst);
+            return error.NotSupported;
+        }
+        const max_chunk: usize = 512 * 1024;
+        var done: usize = 0;
+        while (done < dst.len) {
+            const want = @min(max_chunk, dst.len - done);
+            const req: WalReadReqWire = .{
+                .wal_data_offset_le = intToLe(u64, wal_data_offset + done),
+                .len_le = intToLe(u32, @intCast(want)),
+                .reserved = @splat(0),
+            };
+            const reply = try self.callPeer(io, target_member_id, .wal_read, &std.mem.toBytes(req), true);
+            defer reply.deinit(self.gpa);
+            if (reply.verb != .wal_read_reply) return error.InputOutput;
+            const take = @min(want, reply.payload.len);
+            @memcpy(dst[done..][0..take], reply.payload[0..take]);
+            done += take;
+            if (take < want) break;
+        }
+        return done;
     }
 
     fn nowU64() u64 {
@@ -890,6 +950,31 @@ pub const CoherenceNode = struct {
                     .owner_id = dec.owner_id,
                 });
                 try peer.sendFrame(self.io, self.gpa, .pong, frame.req_id, &.{});
+            },
+            .wal_read => {
+                if (frame.payload.len != @sizeOf(WalReadReqWire)) return error.WireMalformed;
+                var rw: WalReadReqWire = undefined;
+                @memcpy(std.mem.asBytes(&rw), frame.payload);
+                const off = std.mem.readInt(u64, &rw.wal_data_offset_le, .little);
+                const len: usize = std.mem.readInt(u32, &rw.len_le, .little);
+                if (len > wire.MAX_FRAME_PAYLOAD) return error.ValueTooLarge;
+
+                self.wal_mu.lockUncancelable(self.io);
+                const wctx = self.wal_ctx;
+                const wfn = self.wal_fn;
+                self.wal_mu.unlock(self.io);
+
+                if (wfn) |cb| {
+                    const buf = self.gpa.alloc(u8, len) catch return error.OutOfMemory;
+                    defer self.gpa.free(buf);
+                    const got = cb(wctx.?, off, buf) catch {
+                        try peer.sendFrame(self.io, self.gpa, .err_reply, frame.req_id, &.{});
+                        return;
+                    };
+                    try peer.sendFrame(self.io, self.gpa, .wal_read_reply, frame.req_id, buf[0..got]);
+                } else {
+                    try peer.sendFrame(self.io, self.gpa, .err_reply, frame.req_id, &.{});
+                }
             },
             else => {
                 try peer.sendFrame(self.io, self.gpa, .err_reply, frame.req_id, &.{});

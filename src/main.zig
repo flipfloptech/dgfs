@@ -74,7 +74,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, verb, "init")) break :blk cmdInit(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "rbac")) break :blk cmdRbac(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "backend")) break :blk cmdBackend(gpa, io, rest, stdout, stderr);
-        if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, init.environ_map, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "materialize")) break :blk cmdMaterialize(gpa, io, init.environ_map, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
         try printUsage(stderr);
         try stderr.flush();
@@ -383,9 +384,35 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
     return error.InvalidArgument;
 }
 
-fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+fn localWalReadBridge(ctx: *anyopaque, wal_data_offset: u64, dst: []u8) gfs.core.errors.Error!usize {
+    const wal: *gfs.data.LocalWal = @ptrCast(@alignCast(ctx));
+    return wal.readPayload(wal_data_offset, dst);
+}
+
+fn peerWalReadBridge(ctx: *anyopaque, io: std.Io, wal_node_id: u64, wal_data_offset: u64, dst: []u8) gfs.core.errors.Error!usize {
+    const c: *gfs.coherence.CoherenceNode = @ptrCast(@alignCast(ctx));
+    return c.readPeerWal(io, wal_node_id, wal_data_offset, dst);
+}
+
+fn fsFindBackendBridge(ctx: *anyopaque, backend_id: u32) ?gfs.backend.Backend {
+    const fs: *gfs.fs.PosixFs = @ptrCast(@alignCast(ctx));
+    return fs.findBackendDriver(backend_id);
+}
+
+fn fsRouteLogicalBridge(ctx: *anyopaque, full_path: []const u8) ?gfs.data.materializer.RouteTarget {
+    const fs: *gfs.fs.PosixFs = @ptrCast(@alignCast(ctx));
+    const r = fs.routeLogicalPath(full_path) orelse return null;
+    return .{ .backend_id = r.backend_id, .rel_path = r.rel_path };
+}
+
+fn fsReadWalBridge(ctx: *anyopaque, io: std.Io, wal_node_id: u64, wal_data_offset: u64, dst: []u8) gfs.core.errors.Error!usize {
+    const fs: *gfs.fs.PosixFs = @ptrCast(@alignCast(ctx));
+    return fs.readWalExtent(io, wal_node_id, wal_data_offset, dst);
+}
+
+fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     const pd = getFlag(args, "--pd") orelse {
-        try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--peer-listen <ip:port> --member-key <0600-keyfile>] [--ro] <mountpoint>\n");
+        try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>] [--ro] <mountpoint>\n");
         return error.InvalidArgument;
     };
     const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
@@ -396,6 +423,7 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     const peer_advertise = getFlag(args, "--peer-advertise");
     const member_id: u64 = if (getFlag(args, "--member-id")) |s| try std.fmt.parseInt(u64, s, 10) else principal_id;
     const member_key_path = getFlag(args, "--member-key");
+    const wal_dir = getFlag(args, "--wal-dir") orelse gfs.core.knobs.parseStr(env.get("GFS_WAL_DIR"));
     const read_only = hasFlag(args, "--ro");
     const mountpoint = args[args.len - 1];
     if (std.mem.startsWith(u8, mountpoint, "--")) return error.InvalidArgument;
@@ -430,8 +458,25 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
         });
     }
 
+    var local_wal: ?*gfs.data.LocalWal = null;
+    defer if (local_wal) |w| w.close();
+    if (wal_dir) |wdir| {
+        const w = try gfs.data.LocalWal.open(gpa, wdir, member_id);
+        var replayed = try w.replay(io, gpa);
+        replayed.deinit(gpa);
+        local_wal = w;
+    }
+
     var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, policy);
     defer fs.deinit();
+    if (local_wal) |w| {
+        fs.attachWal(w);
+        if (coherence_node) |c| c.setWalReadCallback(w, localWalReadBridge);
+    }
+    if (coherence_node) |c| {
+        fs.attachRemoteWal(c, peerWalReadBridge);
+    }
+    defer if (coherence_node) |c| c.clearWalReadCallback();
 
     for (bes.items) |cfg| {
         // Respect principal's RBAC backend scope: skip backends outside this client's grant!
@@ -481,6 +526,16 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     _ = linux.sigaction(.INT, &sa, null);
     _ = linux.sigaction(.TERM, &sa, null);
 
+    // Start background S3 UploadPartCopy materializer when WAL is enabled!
+    var mat = gfs.data.Materializer.init(gpa, tikv.metaStore(), ns_id, .{
+        .ctx = fs,
+        .findBackend = fsFindBackendBridge,
+        .routeLogicalPath = fsRouteLogicalBridge,
+        .readWal = fsReadWalBridge,
+    }, env);
+    if (local_wal != null) try mat.startBackground(io);
+    defer mat.stopBackground();
+
     const session = try gfs.fuse.FuseSession.mount(gpa, io, fs, .{
         .mountpoint = mountpoint,
         .read_only = read_only,
@@ -488,18 +543,91 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     });
     defer session.unmount();
 
-    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={}, peer={s})\n", .{
+    try stdout.print("dgfs mounted at {s} (principal={d}, backends={d}, ro={}, peer={s}, wal={s})\n", .{
         mountpoint,
         principal_id,
         fs.backends.items.len,
         read_only,
         if (coherence_node) |c| c.advertise_addr else "standalone",
+        wal_dir orelse "off",
     });
     try stdout.flush();
 
     while (!g_stop_signal.load(.acquire)) {
         io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
     }
+}
+
+fn cmdMaterialize(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    const pd = getFlag(args, "--pd") orelse {
+        try stderr.writeAll("Usage: dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--wal-dir <dir>] [--member-id <id>]\n");
+        return error.InvalidArgument;
+    };
+    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
+    const root_pk = try hexDecode32(pk_hex);
+    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    const principal_id: u64 = if (getFlag(args, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
+    const member_id: u64 = if (getFlag(args, "--member-id")) |s| try std.fmt.parseInt(u64, s, 10) else principal_id;
+    const wal_dir = getFlag(args, "--wal-dir") orelse gfs.core.knobs.parseStr(env.get("GFS_WAL_DIR"));
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+    const policy = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    try policy.authorize(principal_id, gfs.core.rbac.PERM_MOUNT_RW, nowNs());
+
+    var bes = try cp.loadVerifiedBackends(io, &policy, nowNs());
+    defer bes.deinit(gpa);
+
+    var local_wal: ?*gfs.data.LocalWal = null;
+    defer if (local_wal) |w| w.close();
+    if (wal_dir) |wdir| {
+        local_wal = try gfs.data.LocalWal.open(gpa, wdir, member_id);
+    }
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, policy);
+    defer fs.deinit();
+    if (local_wal) |w| fs.attachWal(w);
+
+    for (bes.items) |cfg| {
+        const driver: gfs.backend.Backend = switch (cfg.kind) {
+            .mounted => blk: {
+                const mb = gfs.backend.mounted.MountedBackend.open(gpa, cfg.target) catch {
+                    cfg.deinit(gpa);
+                    continue;
+                };
+                break :blk mb.backend();
+            },
+            .s3 => blk: {
+                const creds = if (cfg.cred_ref.len > 0)
+                    try gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                else
+                    try gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
+                break :blk (try gfs.backend.s3.S3Backend.open(gpa, cfg.target, creds)).backend();
+            },
+            else => {
+                cfg.deinit(gpa);
+                continue;
+            },
+        };
+        try fs.attachBackend(cfg, driver);
+    }
+
+    var mat = gfs.data.Materializer.init(gpa, tikv.metaStore(), ns_id, .{
+        .ctx = fs,
+        .findBackend = fsFindBackendBridge,
+        .routeLogicalPath = fsRouteLogicalBridge,
+        .readWal = fsReadWalBridge,
+    }, env);
+    const rep = try mat.materializeAll(io);
+    try stdout.print("Materialized inodes={d} cross_moves={d} part_copy={d} ({d} B) part_upload={d} ({d} B)\n", .{
+        rep.inodes_materialized,
+        rep.cross_backend_moves,
+        rep.part_copy_parts,
+        rep.part_copy_bytes,
+        rep.part_upload_parts,
+        rep.part_upload_bytes,
+    });
 }
 
 fn printUsage(w: *std.Io.Writer) !void {
@@ -512,7 +640,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
         \\  dgfs backend <add|remove|list>   --pd <ip:port> ...
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
-        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--ro] <mountpoint>
+        \\               [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>] [--ro] <mountpoint>
+        \\  dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--wal-dir <dir>] [--member-id <id>]
         \\  dgfs --version
         \\  dgfs --help
         \\

@@ -105,11 +105,12 @@ rm -f /tmp/dgfs-c2.key
 
 log "Cluster root pubkey: $ADMIN_PUB"
 
-# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh 10.60.0.13:7400).
-log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + encrypted peer mesh 10.60.0.13:7400)..."
+# 2. Mount dgfs on dgfs-client (principal 100: /local + /nfs + /s3 + encrypted peer mesh 10.60.0.13:7400 + NVMe WAL).
+log "Mounting dgfs on dgfs-client (FUSE-over-io_uring + peer mesh 10.60.0.13:7400 + NVMe WAL)..."
 incus exec dgfs-client -- bash -euo pipefail -c "
-nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 \
-    --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
+nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 100 \
+    --peer-listen 10.60.0.13:7400 --member-key /etc/dgfs/client1.key --wal-dir /var/lib/dgfs-wal /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -118,11 +119,12 @@ mountpoint -q /mnt/dgfs
 cat /tmp/dgfs-mount.log
 "
 
-# 3. Mount dgfs on dgfs-client2 (principal 101: shared /nfs + /s3 ONLY + encrypted peer mesh 10.60.0.14:7400).
-log "Mounting dgfs on dgfs-client2 (FUSE-over-io_uring + encrypted peer mesh 10.60.0.14:7400)..."
+# 3. Mount dgfs on dgfs-client2 (principal 101: shared /nfs + /s3 ONLY + peer mesh 10.60.0.14:7400 + WAL).
+log "Mounting dgfs on dgfs-client2 (FUSE-over-io_uring + peer mesh 10.60.0.14:7400 + WAL)..."
 incus exec dgfs-client2 -- bash -euo pipefail -c "
-nohup dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 101 \
-    --peer-listen 10.60.0.14:7400 --member-key /etc/dgfs/client2.key /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
+rm -rf /var/lib/dgfs-wal && mkdir -p /var/lib/dgfs-wal
+nohup env GFS_MATERIALIZE_INTERVAL_MS=60000 dgfs mount --pd 10.60.0.10:2379 --cluster-pubkey $ADMIN_PUB --principal-id 101 \
+    --peer-listen 10.60.0.14:7400 --member-key /etc/dgfs/client2.key --wal-dir /var/lib/dgfs-wal /mnt/dgfs >/tmp/dgfs-mount.log 2>&1 </dev/null &
 for _ in \$(seq 1 30); do
     if mountpoint -q /mnt/dgfs; then break; fi
     sleep 0.5
@@ -269,3 +271,103 @@ os.close(fd)
 PY
 
 log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 COHERENCE) PASSED!"
+
+# 10. Rung 5 LIVE NVMe WAL + CROSS-VM WAL READ + RUSTFS S3 UploadPartCopy MATERIALIZER + CROSS-BACKEND MOVE!
+log "Testing Rung 5: 12 MiB S3 file -> base materialize -> 4 KiB random WAL pwrite+fsync -> cross-VM WAL read -> UploadPartCopy!"
+incus exec dgfs-client -- python3 - <<'PY'
+import os
+p = "/mnt/dgfs/s3/big.bin"
+with open(p, "wb") as f:
+    f.write(b"A" * (5 * 1024 * 1024))
+    f.write(b"B" * (5 * 1024 * 1024))
+    f.write(b"C" * (2 * 1024 * 1024))
+    f.flush()
+    os.fsync(f.fileno())
+print("Created 12 MiB /mnt/dgfs/s3/big.bin in WAL!")
+PY
+
+# Base materialization: uploads initial 12 MiB object into RustFS S3!
+incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+    --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100
+
+# Perform 4 KiB random pwrite + fsync at offset 6 MiB (inside Part 2 [5..10 MiB)) -> lands in NVMe WAL!
+incus exec dgfs-client -- python3 - <<'PY'
+import os, time
+patch = (b"DGFS-RUNG5-NVME-WAL-PATCH-OK!---" * 128) # exact 4096 bytes
+assert len(patch) == 4096
+fd = os.open("/mnt/dgfs/s3/big.bin", os.O_RDWR)
+t0 = time.monotonic()
+n = os.pwrite(fd, patch, 6 * 1024 * 1024)
+os.fsync(fd)
+dt_ms = (time.monotonic() - t0) * 1000.0
+os.close(fd)
+assert n == 4096
+print(f"PASS: 4 KiB random pwrite+fsync into 12 MiB S3 file committed to NVMe WAL in {dt_ms:.2f} ms!")
+PY
+
+# BEFORE materializing, Client 2 reads offset 6 MiB -> fetches unmaterialized WAL extent over encrypted PeerConn!
+incus exec dgfs-client2 -- python3 - <<'PY'
+import os
+fd = os.open("/mnt/dgfs/s3/big.bin", os.O_RDONLY)
+b0 = os.pread(fd, 16, 0)
+b6 = os.pread(fd, 32, 6 * 1024 * 1024)
+b11 = os.pread(fd, 16, 11 * 1024 * 1024)
+os.close(fd)
+assert b0 == b"A" * 16, f"unexpected start: {b0!r}"
+assert b6 == b"DGFS-RUNG5-NVME-WAL-PATCH-OK!---", f"client2 missed cross-VM WAL extent: {b6!r}"
+assert b11 == b"C" * 16, f"unexpected tail: {b11!r}"
+print("PASS: client2 read unmaterialized 4 KiB WAL patch at 6 MiB over encrypted peer wire!")
+PY
+
+# Now materialize the patched 12 MiB object -> Part 1 (5 MiB) and Part 3 (2 MiB) MUST use server-side UploadPartCopy!
+MAT_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+    --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100)
+echo "$MAT_OUT"
+echo "$MAT_OUT" | grep -q "part_copy=2 (7340032 B)"
+echo "$MAT_OUT" | grep -q "part_upload=1 (5242880 B)"
+log "PASS: RustFS materialized 12 MiB object with 7,340,032 B server-side UploadPartCopy (ZERO client upload for untouched parts)!"
+
+# Verify native S3 object directly from RustFS 1.1.0 matches SHA-256 of FUSE file on BOTH clients!
+C1_SHA=$(incus exec dgfs-client  -- sha256sum /mnt/dgfs/s3/big.bin | awk '{print $1}')
+C2_SHA=$(incus exec dgfs-client2 -- sha256sum /mnt/dgfs/s3/big.bin | awk '{print $1}')
+S3_SHA=$(incus exec dgfs-client  -- python3 - <<'PY'
+import datetime, hashlib, hmac, urllib.request
+host, ak, sk, region, uri = "10.60.0.11:9000", "rustfsadmin", "rustfsadmin", "us-east-1", "/dgfs-s3/big.bin"
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date, date_stamp = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+eh = hashlib.sha256(b"").hexdigest()
+canon = f"GET\n{uri}\n\nhost:{host}\nx-amz-content-sha256:{eh}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{eh}"
+scope = f"{date_stamp}/{region}/s3/aws4_request"
+sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canon.encode()).hexdigest()}"
+def sign(k, m): return hmac.new(k, m.encode(), hashlib.sha256).digest()
+ks = sign(sign(sign(sign(("AWS4"+sk).encode(), date_stamp), region), "s3"), "aws4_request")
+sig = hmac.new(ks, sts.encode(), hashlib.sha256).hexdigest()
+req = urllib.request.Request(f"http://{host}{uri}", headers={
+    "x-amz-date": amz_date, "x-amz-content-sha256": eh,
+    "Authorization": f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
+})
+h = hashlib.sha256()
+with urllib.request.urlopen(req, timeout=30) as r:
+    while chunk := r.read(262144):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)
+echo "SHA-256 client1=$C1_SHA client2=$C2_SHA native_rustfs=$S3_SHA"
+[[ "$C1_SHA" == "$C2_SHA" && "$C1_SHA" == "$S3_SHA" ]]
+log "PASS: Native RustFS object SHA-256 matches BOTH clients byte-for-byte!"
+
+# 11. Deferred Cross-Backend Move: mv /mnt/dgfs/local/migrate.txt /mnt/dgfs/s3/migrate.txt -> materialize!
+log "Testing deferred cross-backend move (/local -> /s3)..."
+incus exec dgfs-client -- bash -euo pipefail -c '
+echo "cross-backend-local-to-rustfs" >/mnt/dgfs/local/migrate.txt
+mv /mnt/dgfs/local/migrate.txt /mnt/dgfs/s3/migrate.txt
+'
+MOVE_OUT=$(incus exec dgfs-client -- dgfs materialize --pd 10.60.0.10:2379 --cluster-pubkey "$ADMIN_PUB" \
+    --principal-id 100 --wal-dir /var/lib/dgfs-wal --member-id 100)
+echo "$MOVE_OUT"
+echo "$MOVE_OUT" | grep -q "cross_moves=1"
+incus exec dgfs-client2 -- grep -qx "cross-backend-local-to-rustfs" /mnt/dgfs/s3/migrate.txt
+incus exec dgfs-client  -- test ! -e /var/lib/dgfs-local/migrate.txt
+log "PASS: Cross-backend move migrated local->RustFS cleanly and removed source file!"
+log "ALL 5-VM REAL-WORLD INCUS CLUSTER CHECKS (RUNG 3 + RUNG 4 + RUNG 5 WAL/UPLOADPARTCOPY) PASSED!"

@@ -24,6 +24,8 @@ const rbac = @import("../core/rbac.zig");
 const keyspace = @import("../meta/keyspace.zig");
 const store_mod = @import("../meta/store.zig");
 const backend_mod = @import("../backend/backend.zig");
+const wal_mod = @import("../data/wal.zig");
+const overlay = @import("../data/overlay.zig");
 const control = @import("control.zig");
 
 pub const XATTR_PARENT = "system.gfs.parent";
@@ -162,6 +164,10 @@ pub const PosixFs = struct {
     /// Cached logical namespace path per directory inode (reconstructed on miss).
     path_mu: Io.Mutex = .init,
     dir_paths: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    /// Optional Local NVMe WAL + remote peer WAL reader for sub-ms S3 random writes.
+    wal: ?*wal_mod.LocalWal = null,
+    remote_wal_ctx: ?*anyopaque = null,
+    remote_wal_fn: ?overlay.WalReadFn = null,
 
     pub fn init(
         gpa: Allocator,
@@ -209,6 +215,36 @@ pub const PosixFs = struct {
     /// Attach a verified storage backend driver to this mounted filesystem instance.
     pub fn attachBackend(self: *PosixFs, cfg: backend_mod.OwnedBackendConfig, driver: backend_mod.Backend) errors.Error!void {
         self.backends.append(self.gpa, .{ .config = cfg, .driver = driver }) catch return error.OutOfMemory;
+    }
+
+    pub fn attachWal(self: *PosixFs, wal: *wal_mod.LocalWal) void {
+        self.wal = wal;
+    }
+
+    pub fn attachRemoteWal(self: *PosixFs, ctx: *anyopaque, cb: overlay.WalReadFn) void {
+        self.remote_wal_ctx = ctx;
+        self.remote_wal_fn = cb;
+    }
+
+    pub fn findBackendDriver(self: *const PosixFs, backend_id: u32) ?backend_mod.Backend {
+        const entry = self.findBackendById(backend_id) orelse return null;
+        return entry.driver;
+    }
+
+    pub fn routeLogicalPath(self: *const PosixFs, full_path: []const u8) ?control.RouteMatch {
+        return self.routePath(full_path);
+    }
+
+    pub fn readWalExtent(self: *const PosixFs, io: Io, wal_node_id: u64, wal_data_offset: u64, dst: []u8) errors.Error!usize {
+        if (self.wal) |w| {
+            if (wal_node_id == 0 or wal_node_id == w.node_id) {
+                return w.readPayload(wal_data_offset, dst);
+            }
+        }
+        if (self.remote_wal_fn) |cb| {
+            return cb(self.remote_wal_ctx.?, io, wal_node_id, wal_data_offset, dst);
+        }
+        return error.BackendTemporarilyUnavailable;
     }
 
     fn findBackendById(self: *const PosixFs, backend_id: u32) ?*const MountedBackendEntry {
@@ -771,6 +807,9 @@ pub const PosixFs = struct {
                     const bk = keyspace.bindingKey(self.ns_id, dent.child_ino);
                     try tx.delete(&bk);
                 }
+                try overlay.clearOverlays(&tx, self.gpa, self.ns_id, dent.child_ino);
+                const qk = keyspace.materializeQueueKey(self.ns_id, dent.child_ino);
+                try tx.delete(&qk);
                 const ik = keyspace.inodeKey(self.ns_id, dent.child_ino);
                 try tx.delete(&ik);
             }
@@ -951,9 +990,11 @@ pub const PosixFs = struct {
                     } else if (dst_route.rel_path.len > 0) {
                         // Cross-backend move: atomic instant TiKV rename + deferred physical migration!
                         var updated = old_b;
-                        updated.desired_path = dst_route.rel_path;
+                        updated.desired_path = new_full;
                         updated.flags |= keyspace.BINDING_FLAG_RENAME_PENDING;
                         try self.saveBindingInTx(&tx, src_dent.child_ino, updated);
+                        const qk = keyspace.materializeQueueKey(self.ns_id, src_dent.child_ino);
+                        try tx.put(&qk, &.{1});
                     }
                 }
             }
@@ -1092,9 +1133,19 @@ pub const PosixFs = struct {
             if ((rec.mode & linux.S.IFMT) == linux.S.IFDIR) return error.IsDir;
             if (try self.loadBindingRaw(&tx, ino)) |raw_b| {
                 defer self.gpa.free(raw_b);
-                const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+                var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
                 if (self.findBackendById(b.backend_id)) |be| {
-                    try be.driver.truncateNative(io, b.physical_key, req.size);
+                    if (!be.driver.capabilities().supports_random_write and self.wal != null) {
+                        _ = try self.wal.?.appendControl(io, .truncate, ino, 0, req.size, b.materialization_gen);
+                        try overlay.truncateOverlays(&tx, self.gpa, self.ns_id, ino, req.size);
+                        b.flags |= keyspace.BINDING_FLAG_DIRTY_OVERLAY;
+                        b.materialization_gen += 1;
+                        try self.saveBindingInTx(&tx, ino, b);
+                        const qk = keyspace.materializeQueueKey(self.ns_id, ino);
+                        try tx.put(&qk, &.{1});
+                    } else {
+                        try be.driver.truncateNative(io, b.physical_key, req.size);
+                    }
                 }
             }
             rec.size = req.size;
@@ -1204,6 +1255,28 @@ pub const PosixFs = struct {
         const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
         try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, b.backend_id);
         const be = self.findBackendById(b.backend_id) orelse return error.BackendTemporarilyUnavailable;
+        if ((b.flags & keyspace.BINDING_FLAG_DIRTY_OVERLAY) != 0) {
+            var exts = try overlay.loadExtents(&tx, self.gpa, self.ns_id, ino);
+            defer exts.deinit(self.gpa);
+            const BaseCtx = struct {
+                driver: backend_mod.Backend,
+                key: []const u8,
+                fn readBase(ctx: *anyopaque, io_arg: Io, off: u64, out: []u8) errors.Error!usize {
+                    const c: *@This() = @ptrCast(@alignCast(ctx));
+                    return c.driver.readRange(io_arg, c.key, off, out);
+                }
+            };
+            const WalCtx = struct {
+                fs: *const PosixFs,
+                fn readWal(ctx: *anyopaque, io_arg: Io, node_id: u64, off: u64, out: []u8) errors.Error!usize {
+                    const c: *@This() = @ptrCast(@alignCast(ctx));
+                    return c.fs.readWalExtent(io_arg, node_id, off, out);
+                }
+            };
+            var bctx: BaseCtx = .{ .driver = be.driver, .key = b.physical_key };
+            var wctx: WalCtx = .{ .fs = self };
+            return overlay.composeRead(io, &bctx, BaseCtx.readBase, &wctx, WalCtx.readWal, exts.items, b.backend_size, rec.size, offset, dst[0..max_read]);
+        }
         const n = try be.driver.readRange(io, b.physical_key, offset, dst[0..max_read]);
         if (n < max_read) @memset(dst[n..max_read], 0); // POSIX sparse zero fill up to rec.size
         return max_read;
@@ -1215,18 +1288,36 @@ pub const PosixFs = struct {
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{});
-        errdefer tx.deinit();
+        defer tx.deinit();
         var rec = try self.loadInode(&tx, ino);
         if ((rec.flags & keyspace.INODE_FLAG_IMMUTABLE) != 0) return error.PermissionDenied;
         if ((rec.flags & keyspace.INODE_FLAG_APPEND) != 0 and offset < rec.size) return error.PermissionDenied;
 
         const raw_b = (try self.loadBindingRaw(&tx, ino)) orelse return error.InputOutput;
         defer self.gpa.free(raw_b);
-        const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+        var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, b.backend_id);
         const be = self.findBackendById(b.backend_id) orelse return error.BackendTemporarilyUnavailable;
 
-        const written = try be.driver.writeRange(io, b.physical_key, offset, src);
+        const written: usize = if (!be.driver.capabilities().supports_random_write and self.wal != null) blk: {
+            // Sub-millisecond NVMe O_DIRECT WAL commit + TiKV Extent Overlay!
+            const wref = try self.wal.?.appendWrite(io, ino, offset, src, b.materialization_gen);
+            try overlay.applyOverlay(&tx, self.gpa, self.ns_id, ino, .{
+                .kind = .wal_data,
+                .range_start = offset,
+                .range_end = offset + src.len,
+                .wal_node_id = wref.wal_node_id,
+                .wal_data_offset = wref.wal_data_offset,
+                .lsn = wref.lsn,
+            });
+            b.flags |= keyspace.BINDING_FLAG_DIRTY_OVERLAY;
+            b.materialization_gen += 1;
+            try self.saveBindingInTx(&tx, ino, b);
+            const qk = keyspace.materializeQueueKey(self.ns_id, ino);
+            try tx.put(&qk, &.{1});
+            break :blk src.len;
+        } else try be.driver.writeRange(io, b.physical_key, offset, src);
+
         const new_end = offset + written;
         if (new_end > rec.size) {
             rec.size = new_end;
@@ -1270,7 +1361,23 @@ pub const PosixFs = struct {
         if ((mode & FALLOC_FL_PUNCH_HOLE) != 0) {
             if ((mode & FALLOC_FL_KEEP_SIZE) == 0) return error.NotSupported;
             if ((rec.flags & keyspace.INODE_FLAG_APPEND) != 0) return error.PermissionDenied;
-            try be.driver.punchHoleNative(io, b.physical_key, offset, len);
+            if (!be.driver.capabilities().supports_random_write and self.wal != null) {
+                var mb = b;
+                const lsn = try self.wal.?.appendControl(io, .punch_hole, ino, offset, len, mb.materialization_gen);
+                try overlay.applyOverlay(&tx, self.gpa, self.ns_id, ino, .{
+                    .kind = .zero_hole,
+                    .range_start = offset,
+                    .range_end = offset + len,
+                    .lsn = lsn,
+                });
+                mb.flags |= keyspace.BINDING_FLAG_DIRTY_OVERLAY;
+                mb.materialization_gen += 1;
+                try self.saveBindingInTx(&tx, ino, mb);
+                const qk = keyspace.materializeQueueKey(self.ns_id, ino);
+                try tx.put(&qk, &.{1});
+            } else {
+                try be.driver.punchHoleNative(io, b.physical_key, offset, len);
+            }
         } else {
             const end_off = offset + len;
             if ((mode & FALLOC_FL_ZERO_RANGE) != 0) {

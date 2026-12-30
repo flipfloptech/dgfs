@@ -111,6 +111,7 @@ pub const BackendKeyBuf = [10]u8;
 pub const RbacPolicyKeyBuf = [6]u8;
 pub const MemberKeyBuf = [14]u8;
 pub const OrphanKeyBuf = [14]u8;
+pub const MaterializeKeyBuf = [14]u8;
 pub const RevPathKeyBuf = [18]u8;
 
 fn writeSlotHeader(buf: []u8, ns_id: u32, slot: u16, kind: SlotKind) void {
@@ -227,6 +228,13 @@ pub fn memberKey(ns_id: u32, member_id: u64) MemberKeyBuf {
 pub fn orphanKey(ns_id: u32, ino: u64) OrphanKeyBuf {
     var buf: OrphanKeyBuf = undefined;
     writeControlHeader(&buf, ns_id, .orphan);
+    std.mem.writeInt(u64, buf[6..14], ino, .big);
+    return buf;
+}
+
+pub fn materializeQueueKey(ns_id: u32, ino: u64) MaterializeKeyBuf {
+    var buf: MaterializeKeyBuf = undefined;
+    writeControlHeader(&buf, ns_id, .materialize_q);
     std.mem.writeInt(u64, buf[6..14], ino, .big);
     return buf;
 }

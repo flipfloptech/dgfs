@@ -57,6 +57,8 @@ pub const Verb = enum(u16) {
     slot_handover_ack = 31,
     wal_replicate = 40,
     wal_replicate_ack = 41,
+    wal_read = 42,
+    wal_read_reply = 43,
     err_reply = 0xFFFE,
     _,
 

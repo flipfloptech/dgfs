@@ -146,6 +146,11 @@ pub fn formatAmzDate(unix_sec: u64) AmzDate {
     return out;
 }
 
+pub const HeaderKV = struct {
+    name: []const u8, // MUST be lowercase for SigV4 canonical headers
+    value: []const u8,
+};
+
 pub fn sigV4AuthHeader(
     gpa: Allocator,
     method: []const u8,
@@ -153,68 +158,37 @@ pub fn sigV4AuthHeader(
     canonical_query: []const u8,
     host_header: []const u8,
     payload_sha256_hex: []const u8,
-    extra_header_name: ?[]const u8,
-    extra_header_val: ?[]const u8,
+    extra_headers: []const HeaderKV,
     amz_date: AmzDate,
     region: []const u8,
     creds: Credentials,
 ) Allocator.Error![]u8 {
-    // Canonical headers (must be sorted alphabetically!).
+    // Combine base + extra headers and sort strictly alphabetically for AWS SigV4.
+    var all_hdrs: std.ArrayList(HeaderKV) = .empty;
+    defer all_hdrs.deinit(gpa);
+    try all_hdrs.append(gpa, .{ .name = "host", .value = host_header });
+    try all_hdrs.append(gpa, .{ .name = "x-amz-content-sha256", .value = payload_sha256_hex });
+    try all_hdrs.append(gpa, .{ .name = "x-amz-date", .value = &amz_date.amz_date });
+    for (extra_headers) |eh| try all_hdrs.append(gpa, eh);
+
+    std.mem.sort(HeaderKV, all_hdrs.items, {}, struct {
+        fn lessThan(_: void, a: HeaderKV, b: HeaderKV) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+
     var canon_hdrs: std.ArrayList(u8) = .empty;
     defer canon_hdrs.deinit(gpa);
     var signed_hdrs: std.ArrayList(u8) = .empty;
     defer signed_hdrs.deinit(gpa);
 
-    try canon_hdrs.appendSlice(gpa, "host:");
-    try canon_hdrs.appendSlice(gpa, host_header);
-    try canon_hdrs.append(gpa, '\n');
-    try signed_hdrs.appendSlice(gpa, "host");
-
-    // Insert optional extra header alphabetically (e.g. `range` < `x-amz-*`, or `x-amz-copy-source` < `x-amz-date`).
-    var extra_emitted = false;
-    if (extra_header_name) |en| {
-        if (std.mem.order(u8, en, "x-amz-content-sha256") == .lt) {
-            try canon_hdrs.appendSlice(gpa, en);
-            try canon_hdrs.append(gpa, ':');
-            try canon_hdrs.appendSlice(gpa, extra_header_val.?);
-            try canon_hdrs.append(gpa, '\n');
-            try signed_hdrs.append(gpa, ';');
-            try signed_hdrs.appendSlice(gpa, en);
-            extra_emitted = true;
-        }
-    }
-
-    try canon_hdrs.appendSlice(gpa, "x-amz-content-sha256:");
-    try canon_hdrs.appendSlice(gpa, payload_sha256_hex);
-    try canon_hdrs.append(gpa, '\n');
-    try signed_hdrs.appendSlice(gpa, ";x-amz-content-sha256");
-
-    if (extra_header_name) |en| {
-        if (!extra_emitted and std.mem.order(u8, en, "x-amz-date") == .lt) {
-            try canon_hdrs.appendSlice(gpa, en);
-            try canon_hdrs.append(gpa, ':');
-            try canon_hdrs.appendSlice(gpa, extra_header_val.?);
-            try canon_hdrs.append(gpa, '\n');
-            try signed_hdrs.append(gpa, ';');
-            try signed_hdrs.appendSlice(gpa, en);
-            extra_emitted = true;
-        }
-    }
-
-    try canon_hdrs.appendSlice(gpa, "x-amz-date:");
-    try canon_hdrs.appendSlice(gpa, &amz_date.amz_date);
-    try canon_hdrs.append(gpa, '\n');
-    try signed_hdrs.appendSlice(gpa, ";x-amz-date");
-
-    if (extra_header_name) |en| {
-        if (!extra_emitted) {
-            try canon_hdrs.appendSlice(gpa, en);
-            try canon_hdrs.append(gpa, ':');
-            try canon_hdrs.appendSlice(gpa, extra_header_val.?);
-            try canon_hdrs.append(gpa, '\n');
-            try signed_hdrs.append(gpa, ';');
-            try signed_hdrs.appendSlice(gpa, en);
-        }
+    for (all_hdrs.items, 0..) |h, i| {
+        if (i != 0) try signed_hdrs.append(gpa, ';');
+        try signed_hdrs.appendSlice(gpa, h.name);
+        try canon_hdrs.appendSlice(gpa, h.name);
+        try canon_hdrs.append(gpa, ':');
+        try canon_hdrs.appendSlice(gpa, h.value);
+        try canon_hdrs.append(gpa, '\n');
     }
 
     const canon_req = try std.fmt.allocPrint(gpa, "{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{
@@ -268,6 +242,60 @@ pub fn sigV4AuthHeader(
         sig_hex,
     });
 }
+
+pub fn uriEncodeQueryValue(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const hex = "0123456789ABCDEF";
+    for (raw) |c| {
+        const unreserved = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~';
+        if (unreserved) {
+            try out.append(gpa, c);
+        } else {
+            try out.append(gpa, '%');
+            try out.append(gpa, hex[c >> 4]);
+            try out.append(gpa, hex[c & 0x0F]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn parseXmlTag(xml: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
+    const s = std.mem.indexOf(u8, xml, open_tag) orelse return null;
+    const vs = s + open_tag.len;
+    const e = std.mem.indexOfPos(u8, xml, vs, close_tag) orelse return null;
+    return xml[vs..e];
+}
+
+pub fn parseUploadIdXml(xml: []const u8) errors.Error![]const u8 {
+    const id = parseXmlTag(xml, "<UploadId>", "</UploadId>") orelse return error.WireMalformed;
+    if (id.len == 0 or id.len > 512) return error.WireMalformed;
+    return id;
+}
+
+pub fn parseEtagXml(gpa: Allocator, xml: []const u8) errors.Error![]u8 {
+    const raw = parseXmlTag(xml, "<ETag>", "</ETag>") orelse return error.WireMalformed;
+    if (raw.len == 0 or raw.len > 256) return error.WireMalformed;
+    // Unescape XML `&quot;` if returned by S3 server.
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (std.mem.startsWith(u8, raw[i..], "&quot;")) {
+            out.append(gpa, '"') catch return error.OutOfMemory;
+            i += 6;
+        } else {
+            out.append(gpa, raw[i]) catch return error.OutOfMemory;
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(gpa) catch return error.OutOfMemory;
+}
+
+pub const CompletedPart = struct {
+    part_number: u32,
+    etag: []const u8,
+};
 
 // ---------------------------------------------------------------------------
 // Minimal Bounded HTTP/1.1 Response & S3 XML Parser (fuzz-tested)
@@ -477,8 +505,7 @@ pub const S3Backend = struct {
         method: []const u8,
         canonical_uri: []const u8,
         canonical_query: []const u8,
-        extra_hdr_name: ?[]const u8,
-        extra_hdr_val: ?[]const u8,
+        extra_headers: []const HeaderKV,
         body: []const u8,
     ) errors.Error!HttpResponse {
         const addr = Io.net.IpAddress.resolve(io, self.host, self.port) catch return error.HostUnreachable;
@@ -501,8 +528,7 @@ pub const S3Backend = struct {
             canonical_query,
             host_hdr,
             payload_hex,
-            extra_hdr_name,
-            extra_hdr_val,
+            extra_headers,
             amz_date,
             self.region,
             self.creds,
@@ -530,11 +556,11 @@ pub const S3Backend = struct {
         try w.append(&req_buf, self.gpa, &amz_date.amz_date);
         try w.append(&req_buf, self.gpa, "\r\nx-amz-content-sha256: ");
         try w.append(&req_buf, self.gpa, payload_hex);
-        if (extra_hdr_name) |en| {
+        for (extra_headers) |eh| {
             try w.append(&req_buf, self.gpa, "\r\n");
-            try w.append(&req_buf, self.gpa, en);
+            try w.append(&req_buf, self.gpa, eh.name);
             try w.append(&req_buf, self.gpa, ": ");
-            try w.append(&req_buf, self.gpa, extra_hdr_val.?);
+            try w.append(&req_buf, self.gpa, eh.value);
         }
         var cl_buf: [32]u8 = undefined;
         const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{body.len}) catch unreachable;
@@ -585,6 +611,119 @@ pub const S3Backend = struct {
         };
     }
 
+    // -----------------------------------------------------------------------
+    // S3 Multipart Upload & Server-Side `UploadPartCopy` API (charter §7.3)
+    // -----------------------------------------------------------------------
+
+    /// `POST /<bucket>/<key>?uploads=` -> returns owned `upload_id`.
+    pub fn createMultipartUpload(self: *S3Backend, io: Io, rel_path: []const u8) errors.Error![]u8 {
+        const uri = try self.objectUri(rel_path);
+        defer self.gpa.free(uri);
+        const resp = try self.doRequest(io, "POST", uri, "uploads=", &.{}, "");
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        const uid = try parseUploadIdXml(resp.body);
+        return self.gpa.dupe(u8, uid) catch return error.OutOfMemory;
+    }
+
+    /// `PUT /<bucket>/<key>?partNumber=N&uploadId=ID` -> returns owned `ETag`.
+    pub fn uploadPart(self: *S3Backend, io: Io, rel_path: []const u8, upload_id: []const u8, part_number: u32, data: []const u8) errors.Error![]u8 {
+        const uri = try self.objectUri(rel_path);
+        defer self.gpa.free(uri);
+        const enc_uid = uriEncodeQueryValue(self.gpa, upload_id) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_uid);
+        const query = std.fmt.allocPrint(self.gpa, "partNumber={d}&uploadId={s}", .{ part_number, enc_uid }) catch return error.OutOfMemory;
+        defer self.gpa.free(query);
+
+        const resp = try self.doRequest(io, "PUT", uri, query, &.{}, data);
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
+    }
+
+    /// Server-side `UploadPartCopy`: zero client data transfer for untouched 5+ MiB S3 parts!
+    /// `range_start` and `range_end_inclusive` follow RFC 7233 `bytes=start-end`.
+    pub fn uploadPartCopy(
+        self: *S3Backend,
+        io: Io,
+        dst_rel: []const u8,
+        upload_id: []const u8,
+        part_number: u32,
+        src_rel: []const u8,
+        range_start: u64,
+        range_end_inclusive: u64,
+    ) errors.Error![]u8 {
+        const dst_uri = try self.objectUri(dst_rel);
+        defer self.gpa.free(dst_uri);
+        const src_uri = try self.objectUri(src_rel);
+        defer self.gpa.free(src_uri);
+        const enc_uid = uriEncodeQueryValue(self.gpa, upload_id) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_uid);
+        const query = std.fmt.allocPrint(self.gpa, "partNumber={d}&uploadId={s}", .{ part_number, enc_uid }) catch return error.OutOfMemory;
+        defer self.gpa.free(query);
+
+        var rbuf: [64]u8 = undefined;
+        const range_val = std.fmt.bufPrint(&rbuf, "bytes={d}-{d}", .{ range_start, range_end_inclusive }) catch unreachable;
+        const hdrs = [_]HeaderKV{
+            .{ .name = "x-amz-copy-source", .value = src_uri },
+            .{ .name = "x-amz-copy-source-range", .value = range_val },
+        };
+        const resp = try self.doRequest(io, "PUT", dst_uri, query, &hdrs, "");
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        if (parseEtagXml(self.gpa, resp.body)) |etag| return etag else |_| {}
+        return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
+    }
+
+    /// `POST /<bucket>/<key>?uploadId=ID` with `<CompleteMultipartUpload>` XML -> returns final `ETag`.
+    pub fn completeMultipartUpload(self: *S3Backend, io: Io, rel_path: []const u8, upload_id: []const u8, parts: []const CompletedPart) errors.Error![]u8 {
+        const uri = try self.objectUri(rel_path);
+        defer self.gpa.free(uri);
+        const enc_uid = uriEncodeQueryValue(self.gpa, upload_id) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_uid);
+        const query = std.fmt.allocPrint(self.gpa, "uploadId={s}", .{enc_uid}) catch return error.OutOfMemory;
+        defer self.gpa.free(query);
+
+        var xml: std.ArrayList(u8) = .empty;
+        defer xml.deinit(self.gpa);
+        xml.appendSlice(self.gpa, "<CompleteMultipartUpload>") catch return error.OutOfMemory;
+        for (parts) |p| {
+            var line_buf: [320]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "<Part><PartNumber>{d}</PartNumber><ETag>{s}</ETag></Part>", .{ p.part_number, p.etag }) catch return error.ValueTooLarge;
+            xml.appendSlice(self.gpa, line) catch return error.OutOfMemory;
+        }
+        xml.appendSlice(self.gpa, "</CompleteMultipartUpload>") catch return error.OutOfMemory;
+
+        const resp = try self.doRequest(io, "POST", uri, query, &.{}, xml.items);
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        if (parseEtagXml(self.gpa, resp.body)) |etag| return etag else |_| {}
+        return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
+    }
+
+    /// `DELETE /<bucket>/<key>?uploadId=ID` (cleanup on error/abort).
+    pub fn abortMultipartUpload(self: *S3Backend, io: Io, rel_path: []const u8, upload_id: []const u8) void {
+        const uri = self.objectUri(rel_path) catch return;
+        defer self.gpa.free(uri);
+        const enc_uid = uriEncodeQueryValue(self.gpa, upload_id) catch return;
+        defer self.gpa.free(enc_uid);
+        const query = std.fmt.allocPrint(self.gpa, "uploadId={s}", .{enc_uid}) catch return;
+        defer self.gpa.free(query);
+        if (self.doRequest(io, "DELETE", uri, query, &.{}, "")) |resp| {
+            resp.deinit(self.gpa);
+        } else |_| {}
+    }
+
+    /// Direct full-object PUT returning owned new `ETag`.
+    pub fn putObject(self: *S3Backend, io: Io, rel_path: []const u8, body: []const u8) errors.Error![]u8 {
+        const uri = try self.objectUri(rel_path);
+        defer self.gpa.free(uri);
+        const resp = try self.doRequest(io, "PUT", uri, "", &.{}, body);
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
+    }
+
     fn objectUri(self: *const S3Backend, rel_path: []const u8) errors.Error![]u8 {
         const clean = std.mem.trimStart(u8, rel_path, "/");
         return std.fmt.allocPrint(self.gpa, "/{s}/{s}", .{ self.bucket, clean }) catch return error.OutOfMemory;
@@ -609,7 +748,7 @@ pub const S3Backend = struct {
 
         var rbuf: [64]u8 = undefined;
         const range_val = std.fmt.bufPrint(&rbuf, "bytes={d}-{d}", .{ offset, offset + dst.len - 1 }) catch unreachable;
-        const resp = try self.doRequest(io, "GET", uri, "", "range", range_val, "");
+        const resp = try self.doRequest(io, "GET", uri, "", &.{.{ .name = "range", .value = range_val }}, "");
         defer resp.deinit(self.gpa);
 
         if (resp.status == 416) return 0; // EOF past object size
@@ -630,7 +769,7 @@ pub const S3Backend = struct {
         defer if (merged_buf) |mb| self.gpa.free(mb);
 
         if (offset > 0) {
-            const get_resp = try self.doRequest(io, "GET", uri, "", null, null, "");
+            const get_resp = try self.doRequest(io, "GET", uri, "", &.{}, "");
             defer get_resp.deinit(self.gpa);
             const cur_len: usize = if (get_resp.status == 200) get_resp.body.len else 0;
             const new_len: usize = @max(cur_len, @as(usize, @intCast(offset)) + src.len);
@@ -642,7 +781,7 @@ pub const S3Backend = struct {
             payload_to_put = buf;
         }
 
-        const resp = try self.doRequest(io, "PUT", uri, "", null, null, payload_to_put);
+        const resp = try self.doRequest(io, "PUT", uri, "", &.{}, payload_to_put);
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
         return src.len;
@@ -653,7 +792,7 @@ pub const S3Backend = struct {
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
 
-        const resp = try self.doRequest(io, "HEAD", uri, "", null, null, "");
+        const resp = try self.doRequest(io, "HEAD", uri, "", &.{}, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
 
@@ -672,7 +811,7 @@ pub const S3Backend = struct {
         const self = of(ptr);
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
-        const resp = try self.doRequest(io, "PUT", uri, "", null, null, "");
+        const resp = try self.doRequest(io, "PUT", uri, "", &.{}, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
     }
@@ -685,7 +824,7 @@ pub const S3Backend = struct {
         const self = of(ptr);
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
-        const resp = try self.doRequest(io, "DELETE", uri, "", null, null, "");
+        const resp = try self.doRequest(io, "DELETE", uri, "", &.{}, "");
         defer resp.deinit(self.gpa);
         if (resp.status != 204 and resp.status != 200 and resp.status != 404) return mapHttpStatus(resp.status);
     }
@@ -699,7 +838,7 @@ pub const S3Backend = struct {
         const copy_src = try self.objectUri(old_rel);
         defer self.gpa.free(copy_src);
 
-        const resp = try self.doRequest(io, "PUT", new_uri, "", "x-amz-copy-source", copy_src, "");
+        const resp = try self.doRequest(io, "PUT", new_uri, "", &.{.{ .name = "x-amz-copy-source", .value = copy_src }}, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
         try unlinkNative(ptr, io, old_rel);
@@ -710,12 +849,12 @@ pub const S3Backend = struct {
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
         if (size == 0) {
-            const resp = try self.doRequest(io, "PUT", uri, "", null, null, "");
+            const resp = try self.doRequest(io, "PUT", uri, "", &.{}, "");
             defer resp.deinit(self.gpa);
             if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
             return;
         }
-        const get_resp = try self.doRequest(io, "GET", uri, "", null, null, "");
+        const get_resp = try self.doRequest(io, "GET", uri, "", &.{}, "");
         defer get_resp.deinit(self.gpa);
         const buf = self.gpa.alloc(u8, @intCast(size)) catch return error.OutOfMemory;
         defer self.gpa.free(buf);
@@ -724,7 +863,7 @@ pub const S3Backend = struct {
             const keep = @min(get_resp.body.len, buf.len);
             @memcpy(buf[0..keep], get_resp.body[0..keep]);
         }
-        const put_resp = try self.doRequest(io, "PUT", uri, "", null, null, buf);
+        const put_resp = try self.doRequest(io, "PUT", uri, "", &.{}, buf);
         defer put_resp.deinit(self.gpa);
         if (put_resp.status < 200 or put_resp.status >= 300) return mapHttpStatus(put_resp.status);
     }
@@ -752,7 +891,7 @@ pub const S3Backend = struct {
         const query = std.fmt.allocPrint(self.gpa, "delimiter=%2F&list-type=2&prefix={s}", .{prefix}) catch return error.OutOfMemory;
         defer self.gpa.free(query);
 
-        const resp = try self.doRequest(io, "GET", bucket_uri, query, null, null, "");
+        const resp = try self.doRequest(io, "GET", bucket_uri, query, &.{}, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
         return parseListObjectsXml(gpa, resp.body, prefix);
@@ -928,11 +1067,118 @@ fn s3ParsersFuzz(_: void, smith: *std.testing.Smith) !void {
 
     _ = parseEndpoint(input) catch {};
     _ = parseHttpHead(input) catch {};
+    _ = parseUploadIdXml(input) catch {};
+    if (parseEtagXml(gpa, input)) |e| gpa.free(e) else |_| {}
     if (decodeChunkedBody(gpa, input)) |b| gpa.free(b) else |_| {}
     if (parseListObjectsXml(gpa, input, "dir/")) |*ls| {
         var mut = ls.*;
         mut.deinit(gpa);
     } else |_| {}
+}
+
+test "S3Backend multipart UploadPartCopy + UploadPart + CompleteMultipartUpload loopback wire test" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const bind_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+
+    const MiniMpu = struct {
+        srv: *Io.net.Server,
+        saw_copy_range: std.atomic.Value(bool) = .init(false),
+        saw_complete: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var handled: usize = 0;
+            while (handled < 4) : (handled += 1) {
+                const conn = self.srv.accept(testing.io) catch return;
+                defer conn.close(testing.io);
+                var buf: [8192]u8 = undefined;
+                var total: usize = 0;
+                var hdr_end: ?usize = null;
+                var content_len: usize = 0;
+                while (total < buf.len) {
+                    var iov = [_][]u8{buf[total..]};
+                    const n = conn.read(testing.io, &iov) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (hdr_end == null) {
+                        if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |he| {
+                            hdr_end = he;
+                            var hit = std.mem.splitSequence(u8, buf[0..he], "\r\n");
+                            _ = hit.next();
+                            while (hit.next()) |line| {
+                                if (std.mem.indexOfScalar(u8, line, ':')) |c| {
+                                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..c], " \t"), "content-length")) {
+                                        content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[c + 1 ..], " \t"), 10) catch 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hdr_end) |he| {
+                        if (total >= he + 4 + content_len) break;
+                    }
+                }
+                const he = hdr_end orelse continue;
+                const req_head = buf[0..he];
+                const line_end = std.mem.indexOf(u8, req_head, "\r\n") orelse continue;
+                const req_line = req_head[0..line_end];
+
+                var wbuf: [4096]u8 = undefined;
+                var sw = conn.writer(testing.io, &wbuf);
+                if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.indexOf(u8, req_line, "?uploads=") != null) {
+                    const body = "<InitiateMultipartUploadResult><UploadId>up-42</UploadId></InitiateMultipartUploadResult>";
+                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }) catch {};
+                } else if (std.mem.startsWith(u8, req_line, "PUT ") and std.mem.indexOf(u8, req_head, "x-amz-copy-source-range: bytes=0-4095") != null) {
+                    self.saw_copy_range.store(true, .release);
+                    const body = "<CopyPartResult><ETag>&quot;copy-part-1&quot;</ETag></CopyPartResult>";
+                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }) catch {};
+                } else if (std.mem.startsWith(u8, req_line, "PUT ") and std.mem.indexOf(u8, req_line, "partNumber=2") != null) {
+                    sw.interface.writeAll("HTTP/1.1 200 OK\r\nETag: \"upload-part-2\"\r\nContent-Length: 0\r\n\r\n") catch {};
+                } else if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.indexOf(u8, req_line, "uploadId=up-42") != null) {
+                    self.saw_complete.store(true, .release);
+                    const body = "<CompleteMultipartUploadResult><ETag>\"final-mpu-etag\"</ETag></CompleteMultipartUploadResult>";
+                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }) catch {};
+                }
+                sw.interface.flush() catch {};
+            }
+        }
+    };
+
+    var mini: MiniMpu = .{ .srv = &srv };
+    const th = try std.Thread.spawn(.{}, MiniMpu.run, .{&mini});
+
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/dgfs-s3", .{port});
+    defer gpa.free(url);
+    const creds = try Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin");
+    const s3 = try S3Backend.open(gpa, url, creds);
+    defer s3.backend().deinit();
+
+    const uid = try s3.createMultipartUpload(io, "big.bin");
+    defer gpa.free(uid);
+    try testing.expectEqualStrings("up-42", uid);
+
+    const e1 = try s3.uploadPartCopy(io, "big.bin", uid, 1, "big.bin", 0, 4095);
+    defer gpa.free(e1);
+    try testing.expectEqualStrings("\"copy-part-1\"", e1);
+
+    const e2 = try s3.uploadPart(io, "big.bin", uid, 2, "patched-bytes");
+    defer gpa.free(e2);
+    try testing.expectEqualStrings("\"upload-part-2\"", e2);
+
+    const final_etag = try s3.completeMultipartUpload(io, "big.bin", uid, &.{
+        .{ .part_number = 1, .etag = e1 },
+        .{ .part_number = 2, .etag = e2 },
+    });
+    defer gpa.free(final_etag);
+    try testing.expectEqualStrings("\"final-mpu-etag\"", final_etag);
+
+    th.join();
+    try testing.expect(mini.saw_copy_range.load(.acquire));
+    try testing.expect(mini.saw_complete.load(.acquire));
 }
 
 test "fuzz: S3 HTTP head, chunked body, endpoint, and ListObjectsV2 XML parsers are total on arbitrary bytes" {

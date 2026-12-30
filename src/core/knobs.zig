@@ -66,6 +66,10 @@ pub const registry = [_]Knob{
     .{ .key = "GFS_FUSE_SAME_LANE_DISPATCH", .kind = .bool, .default = "1", .class = .ab_lever, .doc = "Dispatch spawns from a lane onto the same lane by default. A/B lever: 0 forces round-robin." },
     .{ .key = "GFS_TEST_EXEC_DROP_WAKE", .kind = .bool, .default = "0", .class = .test_seam, .doc = "Test seam: drop the first cross-thread lane wake to prove the 100 ms backstop rescue." },
 
+    // ---- Local NVMe WAL & async S3 materializer (read by main.zig, data/materializer.zig) ----
+    .{ .key = "GFS_WAL_DIR", .kind = .str, .default = "-", .class = .config, .doc = "Optional local NVMe WAL directory for sub-ms S3 random write durability." },
+    .{ .key = "GFS_MATERIALIZE_INTERVAL_MS", .kind = .{ .int = .{ .lo = 100, .hi = MS_MAX } }, .default = "5000", .class = .config, .doc = "Background S3 UploadPartCopy materializer sweep interval in milliseconds." },
+
     // ---- Test & fuzz harness (read by core/testkit.zig, core/fuzzkit.zig) ----
     .{ .key = "GFS_TEST_RELEASE_GATE", .kind = .harness, .default = "0", .class = .harness, .doc = "Harness: release-gate mode turning non-exempt skips into failures." },
     .{ .key = "GFS_TEST_FUZZ_REPLAY", .kind = .harness, .default = "-", .class = .harness, .doc = "Harness: file path replayed through fuzzkit.fuzz targets before corpus." },
