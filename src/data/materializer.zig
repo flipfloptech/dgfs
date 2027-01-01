@@ -23,6 +23,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const checksum = @import("../core/checksum.zig");
 const counters = @import("../core/counters.zig");
 const derive = @import("../core/derive.zig");
 const errors = @import("../core/errors.zig");
@@ -82,6 +83,15 @@ pub const Materializer = struct {
     resolver: BackendResolver,
     /// Exposed for tests (override S3 5 MiB minimum in fast unit tests).
     min_part_size: u64 = MIN_PART_SIZE,
+    /// Optional callback invoked after an inode is materialized onto S3 so live
+    /// open-file fast-path caches refresh `backend_size` cleanly.
+    on_materialized_ctx: ?*anyopaque = null,
+    on_materialized_fn: ?*const fn (ctx: *anyopaque, io: Io, ino: u64) void = null,
+    /// Optional predicate used ONLY by `bgLoop` to defer background materialization
+    /// of hot, actively-written open files (avoids wasted multi-100 MiB uploads that
+    /// CAS-abort against live writers; explicit `materializeAll` always runs).
+    skip_active_ctx: ?*anyopaque = null,
+    skip_active_fn: ?*const fn (ctx: *anyopaque, io: Io, ino: u64) bool = null,
 
     stop: std.atomic.Value(bool) = .init(false),
     bg_thread: ?std.Thread = null,
@@ -134,12 +144,16 @@ pub const Materializer = struct {
             elapsed += 100;
             if (elapsed < self.interval_ms) continue;
             elapsed = 0;
-            _ = self.materializeAll(io) catch {};
+            _ = self.materializeQueue(io, true) catch {};
         }
     }
 
     /// Drain every queued inode in TiKV `materialize_q` (`DOMAIN_CONTROL || 0x0A`).
     pub fn materializeAll(self: *Materializer, io: Io) errors.Error!MaterializeReport {
+        return self.materializeQueue(io, false);
+    }
+
+    fn materializeQueue(self: *Materializer, io: Io, defer_active_writers: bool) errors.Error!MaterializeReport {
         stats.materializer_runs.inc();
         var rep: MaterializeReport = .{};
 
@@ -166,6 +180,12 @@ pub const Materializer = struct {
         }
 
         for (inos.items) |ino| {
+            if (defer_active_writers and self.stop.load(.acquire)) break;
+            if (defer_active_writers) {
+                if (self.skip_active_fn) |pred| {
+                    if (pred(self.skip_active_ctx.?, io, ino)) continue;
+                }
+            }
             const sub = self.materializeInode(io, ino) catch |err| {
                 log.warn("materializer: ino={d} skipped ({s})", .{ ino, @errorName(err) });
                 continue;
@@ -227,14 +247,21 @@ pub const Materializer = struct {
 
         const be = self.resolver.findBackend(self.resolver.ctx, backend_id) orelse return error.BackendTemporarilyUnavailable;
 
-        // 2. Drain dirty overlay onto backend (S3 UploadPartCopy multipart OR single PUT).
+        const posix_meta: backend_mod.PosixMeta = .{
+            .mode = rec.mode & 0o7777,
+            .uid = rec.uid,
+            .gid = rec.gid,
+        };
+
+        // 2. Drain dirty overlay onto backend (S3 UploadPartCopy multipart OR single PUT,
+        //    piggybacking `x-amz-meta-dgfs-{mode,uid,gid}` in the exact same request!).
         if ((flags & keyspace.BINDING_FLAG_DIRTY_OVERLAY) != 0) {
             var new_etag: []u8 = &.{};
             defer if (new_etag.len > 0) self.gpa.free(new_etag);
 
             if (be.capabilities().kind == .s3) {
                 const s3: *s3_mod.S3Backend = @ptrCast(@alignCast(be.ptr));
-                new_etag = try self.materializeS3Object(io, be, s3, phys_key, base_size, rec.size, exts.items, &rep);
+                new_etag = try self.materializeS3Object(io, be, s3, phys_key, base_size, rec.size, exts.items, posix_meta, &rep);
             } else {
                 // Generic mounted backend overlay flush.
                 const buf = self.gpa.alloc(u8, @intCast(rec.size)) catch return error.OutOfMemory;
@@ -244,6 +271,7 @@ pub const Materializer = struct {
                 _ = try be.writeRange(io, phys_key, 0, buf);
                 try be.truncateNative(io, phys_key, rec.size);
                 try be.fsyncNative(io, phys_key);
+                be.setMetaNative(io, phys_key, posix_meta) catch {};
             }
 
             // 3. Atomic TiKV CAS commit checking `materialization_gen == snap_gen`!
@@ -264,7 +292,7 @@ pub const Materializer = struct {
 
             try overlay.clearOverlays(&tx, self.gpa, self.ns_id, ino);
             var updated = cur;
-            updated.flags &= ~keyspace.BINDING_FLAG_DIRTY_OVERLAY;
+            updated.flags &= ~(keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_DIRTY_META);
             updated.backend_size = rec.size;
             updated.materialization_gen = snap_gen + 1;
             if (new_etag.len > 0) updated.etag = new_etag;
@@ -273,13 +301,51 @@ pub const Materializer = struct {
             const enc = updated.encode(&bbuf) catch return error.NameTooLong;
             try tx.put(&bk, enc);
 
-            if ((updated.flags & keyspace.BINDING_FLAG_RENAME_PENDING) == 0) {
+            if ((updated.flags & (keyspace.BINDING_FLAG_RENAME_PENDING | keyspace.BINDING_FLAG_DIRTY_META)) == 0) {
                 const qk = keyspace.materializeQueueKey(self.ns_id, ino);
                 try tx.delete(&qk);
             }
             _ = try tx.commit();
+            if (self.on_materialized_fn) |cb| cb(self.on_materialized_ctx.?, io, ino);
             rep.inodes_materialized += 1;
             stats.materializer_inodes_done.inc();
+            snap_gen += 1;
+            flags = updated.flags;
+        } else if ((flags & keyspace.BINDING_FLAG_DIRTY_META) != 0) {
+            // 3b. Clean S3 object whose POSIX permissions (chmod/chown) changed in TiKV:
+            //     persist `x-amz-meta-dgfs-{mode,uid,gid}` via server-side CopyObject!
+            var new_etag: []u8 = &.{};
+            defer if (new_etag.len > 0) self.gpa.free(new_etag);
+            if (be.capabilities().kind == .s3) {
+                const s3: *s3_mod.S3Backend = @ptrCast(@alignCast(be.ptr));
+                new_etag = try s3.copyObjectReplaceMeta(io, phys_key, posix_meta);
+            } else {
+                be.setMetaNative(io, phys_key, posix_meta) catch {};
+            }
+
+            var tx = try self.store.begin(io, .{ .pessimistic = true });
+            defer tx.deinit();
+            const bk = keyspace.bindingKey(self.ns_id, ino);
+            try tx.lockKeys(self.gpa, &.{&bk});
+            const cur_raw = (try tx.get(self.gpa, &bk)) orelse return rep;
+            defer self.gpa.free(cur_raw);
+            const cur = keyspace.BackendBinding.decode(cur_raw) catch return error.Corrupt;
+            if (cur.materialization_gen != snap_gen) {
+                stats.materializer_cas_retries.inc();
+                return rep;
+            }
+            var updated = cur;
+            updated.flags &= ~keyspace.BINDING_FLAG_DIRTY_META;
+            updated.materialization_gen = snap_gen + 1;
+            if (new_etag.len > 0) updated.etag = new_etag;
+            var bbuf: [9000]u8 = undefined;
+            const enc = updated.encode(&bbuf) catch return error.NameTooLong;
+            try tx.put(&bk, enc);
+            if ((updated.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) == 0) {
+                const qk = keyspace.materializeQueueKey(self.ns_id, ino);
+                try tx.delete(&qk);
+            }
+            _ = try tx.commit();
             snap_gen += 1;
             flags = updated.flags;
         }
@@ -289,7 +355,7 @@ pub const Materializer = struct {
             if (self.resolver.routeLogicalPath(self.resolver.ctx, desired_path)) |dst_route| {
                 if (dst_route.backend_id != backend_id and dst_route.rel_path.len > 0) {
                     const dst_be = self.resolver.findBackend(self.resolver.ctx, dst_route.backend_id) orelse return error.BackendTemporarilyUnavailable;
-                    try self.migrateCrossBackend(io, ino, be, phys_key, dst_be, dst_route.backend_id, dst_route.rel_path, rec.size, snap_gen);
+                    try self.migrateCrossBackend(io, ino, be, phys_key, dst_be, dst_route.backend_id, dst_route.rel_path, rec.size, posix_meta, snap_gen);
                     rep.cross_backend_moves += 1;
                     stats.materializer_cross_moves.inc();
                 }
@@ -308,12 +374,13 @@ pub const Materializer = struct {
         base_size: u64,
         file_size: u64,
         exts: []const overlay.OverlayExtent,
+        posix_meta: backend_mod.PosixMeta,
         rep: *MaterializeReport,
     ) errors.Error![]u8 {
         var bctx: BaseCtx = .{ .be = be, .key = phys_key };
         const part_size: u64 = derive.clamp(file_size / 1000, self.min_part_size, MAX_PART_SIZE);
 
-        // Files smaller than 1 multipart part -> single atomic PUT!
+        // Files smaller than 1 multipart part -> single atomic PUT with `x-amz-meta-dgfs-*`!
         if (file_size <= part_size) {
             const buf = self.gpa.alloc(u8, @intCast(file_size)) catch return error.OutOfMemory;
             defer self.gpa.free(buf);
@@ -324,11 +391,11 @@ pub const Materializer = struct {
             rep.part_upload_bytes += file_size;
             stats.materializer_part_upload_parts.inc();
             stats.materializer_part_upload_bytes.add(file_size);
-            return s3.putObject(io, phys_key, buf);
+            return s3.putObjectWithMeta(io, phys_key, buf, posix_meta);
         }
 
         // Multipart upload leveraging server-side `UploadPartCopy` for untouched aligned parts!
-        const upload_id = try s3.createMultipartUpload(io, phys_key);
+        const upload_id = try s3.createMultipartUploadWithMeta(io, phys_key, posix_meta);
         defer self.gpa.free(upload_id);
 
         var parts: std.ArrayList(s3_mod.CompletedPart) = .empty;
@@ -385,24 +452,55 @@ pub const Materializer = struct {
         dst_backend_id: u32,
         dst_rel: []const u8,
         file_size: u64,
+        posix_meta: backend_mod.PosixMeta,
         snap_gen: u64,
     ) errors.Error!void {
+        // Escape unsafe S3 keys (>960 B, control bytes, non-UTF-8) under `.dgfs-long/<ino>`.
+        const dst_is_s3 = (dst_be.capabilities().kind == .s3);
+        const dst_escape = dst_is_s3 and keyspace.s3KeyNeedsEscape(dst_rel);
+        var dst_phys_owned: ?[]u8 = null;
+        defer if (dst_phys_owned) |p| self.gpa.free(p);
+        const dst_phys: []const u8 = if (dst_escape) blk: {
+            dst_phys_owned = std.fmt.allocPrint(self.gpa, ".dgfs-long/{x:0>16}", .{ino}) catch return error.OutOfMemory;
+            break :blk dst_phys_owned.?;
+        } else dst_rel;
+
         // Stream bytes from source backend into destination backend native path.
-        try dst_be.createNative(io, dst_rel, 0o644);
-        if (file_size > 0) {
+        if (dst_is_s3) {
+            const s3: *s3_mod.S3Backend = @ptrCast(@alignCast(dst_be.ptr));
             const buf = self.gpa.alloc(u8, @intCast(file_size)) catch return error.OutOfMemory;
             defer self.gpa.free(buf);
             @memset(buf, 0);
-            _ = try src_be.readRange(io, src_key, 0, buf);
-            _ = try dst_be.writeRange(io, dst_rel, 0, buf);
+            if (file_size > 0) _ = try src_be.readRange(io, src_key, 0, buf);
+            const etag = try s3.putObjectWithMeta(io, dst_phys, buf, posix_meta);
+            self.gpa.free(etag);
+        } else {
+            try dst_be.createNative(io, dst_rel, posix_meta.mode & 0o777);
+            if (file_size > 0) {
+                const buf = self.gpa.alloc(u8, @intCast(file_size)) catch return error.OutOfMemory;
+                defer self.gpa.free(buf);
+                @memset(buf, 0);
+                _ = try src_be.readRange(io, src_key, 0, buf);
+                _ = try dst_be.writeRange(io, dst_rel, 0, buf);
+            }
+            dst_be.setMetaNative(io, dst_rel, posix_meta) catch {};
+            try dst_be.fsyncNative(io, dst_rel);
         }
-        try dst_be.fsyncNative(io, dst_rel);
 
         var tx = try self.store.begin(io, .{ .pessimistic = true });
         defer tx.deinit();
         const ik = keyspace.inodeKey(self.ns_id, ino);
         const bk = keyspace.bindingKey(self.ns_id, ino);
-        try tx.lockKeys(self.gpa, &.{ &ik, &bk });
+        const raw_peek = (try tx.get(self.gpa, &bk)) orelse return;
+        defer self.gpa.free(raw_peek);
+        const peek = keyspace.BackendBinding.decode(raw_peek) catch return error.Corrupt;
+        const is_cow = (peek.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0;
+        const ck = keyspace.cowRefKey(self.ns_id, peek.backend_id, checksum.hash64(peek.physical_key));
+        if (is_cow) {
+            try tx.lockKeys(self.gpa, &.{ &ik, &bk, &ck });
+        } else {
+            try tx.lockKeys(self.gpa, &.{ &ik, &bk });
+        }
 
         const raw_b = (try tx.get(self.gpa, &bk)) orelse return;
         defer self.gpa.free(raw_b);
@@ -410,6 +508,24 @@ pub const Materializer = struct {
         if (cur.materialization_gen != snap_gen) {
             stats.materializer_cas_retries.inc();
             return;
+        }
+
+        var should_unlink_src = true;
+        if ((cur.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0) {
+            const cur_ck = keyspace.cowRefKey(self.ns_id, cur.backend_id, checksum.hash64(cur.physical_key));
+            if (try tx.get(self.gpa, &cur_ck)) |raw_ref| {
+                defer self.gpa.free(raw_ref);
+                const cnt: u64 = if (raw_ref.len == 8) std.mem.readInt(u64, raw_ref[0..8], .little) else 1;
+                if (cnt <= 1) {
+                    try tx.delete(&cur_ck);
+                    should_unlink_src = true;
+                } else {
+                    var nbuf: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &nbuf, cnt - 1, .little);
+                    try tx.put(&cur_ck, &nbuf);
+                    should_unlink_src = false;
+                }
+            }
         }
 
         const raw_i = (try tx.get(self.gpa, &ik)) orelse return;
@@ -422,20 +538,33 @@ pub const Materializer = struct {
 
         var updated = cur;
         updated.backend_id = dst_backend_id;
-        updated.physical_key = dst_rel;
+        updated.physical_key = dst_phys;
         updated.desired_path = dst_rel;
-        updated.flags &= ~keyspace.BINDING_FLAG_RENAME_PENDING;
+        updated.flags &= ~(keyspace.BINDING_FLAG_RENAME_PENDING | keyspace.BINDING_FLAG_COW_SHARED | keyspace.BINDING_FLAG_ESCAPED_NAME);
+        if (dst_escape) updated.flags |= keyspace.BINDING_FLAG_ESCAPED_NAME;
         updated.materialization_gen = snap_gen + 1;
         var bbuf: [9000]u8 = undefined;
         const enc = updated.encode(&bbuf) catch return error.NameTooLong;
         try tx.put(&bk, enc);
 
+        if (should_unlink_src) {
+            const old_rk = keyspace.revPathIdxKey(self.ns_id, cur.backend_id, checksum.hash64(cur.physical_key));
+            try tx.delete(&old_rk);
+        }
+        const new_rk = keyspace.revPathIdxKey(self.ns_id, dst_backend_id, checksum.hash64(dst_phys));
+        var ino_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ino_le, ino, .little);
+        try tx.put(&new_rk, &ino_le);
+
         const qk = keyspace.materializeQueueKey(self.ns_id, ino);
         try tx.delete(&qk);
         _ = try tx.commit();
 
-        // Remove old native file on source backend only AFTER TiKV atomic flip succeeded!
-        src_be.unlinkNative(io, src_key) catch {};
+        // Remove old native file on source backend only AFTER TiKV atomic flip succeeded
+        // AND no sibling CoW clones still reference `src_key`!
+        if (should_unlink_src) {
+            src_be.unlinkNative(io, src_key) catch {};
+        }
     }
 
     fn deleteQueueKey(self: *const Materializer, io: Io, ino: u64) errors.Error!void {
@@ -713,4 +842,86 @@ test "Materializer: S3 UploadPartCopy reuses untouched parts, composes dirty WAL
     const dec_b = try keyspace.BackendBinding.decode(raw_b);
     try testing.expectEqual(@as(u32, 0), dec_b.flags & keyspace.BINDING_FLAG_DIRTY_OVERLAY);
     try testing.expectEqualStrings("\"mat-final\"", dec_b.etag);
+}
+
+test "Materializer stopBackground regression: background sweep stops promptly when stop is set instead of draining all remaining queued inodes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const mounted_mod = @import("../backend/mounted.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    const mb = try mounted_mod.MountedBackend.open(gpa, root_abs);
+    const be = mb.backend();
+    defer be.deinit();
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+
+    // Queue 8 dirty inodes on TiKV.
+    for (0..8) |i| {
+        const ino: u64 = 100 + i;
+        const fname = try std.fmt.allocPrint(gpa, "f{d}.bin", .{i});
+        defer gpa.free(fname);
+        try be.createNative(io, fname, 0o644);
+        var tx = try kv.metaStore().begin(io, .{});
+        errdefer tx.deinit();
+        var ibuf: [keyspace.InodeRecord.wire_len]u8 = undefined;
+        (keyspace.InodeRecord{ .mode = std.os.linux.S.IFREG | 0o644, .uid = 0, .gid = 0, .nlink = 1, .backend_id = 1, .size = 0 }).encode(&ibuf);
+        const ik = keyspace.inodeKey(1, ino);
+        try tx.put(&ik, &ibuf);
+        var bbuf: [512]u8 = undefined;
+        const enc_b = try (keyspace.BackendBinding{
+            .backend_id = 1,
+            .flags = keyspace.BINDING_FLAG_DIRTY_OVERLAY,
+            .backend_size = 0,
+            .materialization_gen = 1,
+            .physical_key = fname,
+            .desired_path = fname,
+        }).encode(&bbuf);
+        const bk = keyspace.bindingKey(1, ino);
+        try tx.put(&bk, enc_b);
+        const qk = keyspace.materializeQueueKey(1, ino);
+        try tx.put(&qk, &.{1});
+        _ = try tx.commit();
+    }
+
+    const ResCtx = struct {
+        be: backend_mod.Backend,
+        fn find(p: *anyopaque, id: u32) ?backend_mod.Backend {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            return if (id == 1) c.be else null;
+        }
+        fn route(_: *anyopaque, _: []const u8) ?RouteTarget {
+            return null;
+        }
+        fn rWal(_: *anyopaque, _: Io, _: u64, _: u64, _: []u8) errors.Error!usize {
+            return error.FileNotFound;
+        }
+    };
+    var rctx: ResCtx = .{ .be = be };
+    var mat = Materializer.init(gpa, kv.metaStore(), 1, .{
+        .ctx = &rctx,
+        .findBackend = ResCtx.find,
+        .routeLogicalPath = ResCtx.route,
+        .readWal = ResCtx.rWal,
+    }, null);
+
+    // Signal `mat.stop = true` right after the 1st inode finishes (simulating umount!).
+    const Stopper = struct {
+        mat: *Materializer,
+        fn onDone(p: *anyopaque, _: Io, _: u64) void {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            s.mat.stop.store(true, .release);
+        }
+    };
+    var stopper: Stopper = .{ .mat = &mat };
+    mat.on_materialized_ctx = &stopper;
+    mat.on_materialized_fn = Stopper.onDone;
+
+    const rep = try mat.materializeQueue(io, true);
+    try testing.expectEqual(@as(u64, 1), rep.inodes_materialized);
 }

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# fsck.fuse.dgfs [-a|-n|-y|-f] <dev>
+set -euo pipefail
+
+ENV_FILE="${DGFS_FSTESTS_ENV:-/run/dgfs-fstests.env}"
+[ -f "$ENV_FILE" ] || { echo "fsck.fuse.dgfs: missing $ENV_FILE" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+DEV=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *) DEV="$arg" ;;
+    esac
+done
+[ -n "$DEV" ] || { echo "fsck.fuse.dgfs: missing device" >&2; exit 1; }
+
+if [ "$DEV" = "${TEST_LOOP:-}" ]; then
+    SET_NAME="test"
+elif [ "$DEV" = "${SCRATCH_LOOP:-}" ]; then
+    SET_NAME="scratch"
+else
+    SET_NAME="$(basename "$DEV")"
+fi
+SET_DIR="$WORK_DIR/sets/$SET_NAME"
+[ -f "$SET_DIR/meta.env" ] || { echo "fsck.fuse.dgfs: missing $SET_DIR/meta.env" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$SET_DIR/meta.env"
+
+# Wait briefly for unmounted daemons to exit cleanly before checking
+for pf in "$SET_DIR"/pid*; do
+    [ -f "$pf" ] || continue
+    OP=$(cat "$pf" 2>/dev/null || true)
+    for _ in $(seq 1 30); do kill -0 "$OP" 2>/dev/null || break; sleep 0.05; done
+done
+
+exec "$DGFS_BIN" fsck --pd "$PD_ADDR" --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB"

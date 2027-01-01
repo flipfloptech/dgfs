@@ -156,20 +156,24 @@ pub const ExternalWatcher = struct {
                             if (pos + step > n) break;
 
                             var skip = false;
+                            const bid_opt = self.backendForWd(ev.wd);
                             if (ev.len > 0) {
                                 const name_raw = ev_buf[pos + @sizeOf(linux.inotify_event) .. pos + step];
                                 const nul = std.mem.indexOfScalar(u8, name_raw, 0) orelse name_raw.len;
                                 const name = name_raw[0..nul];
                                 if (std.mem.eql(u8, name, identity_mod.STAMP_FILENAME) or
                                     std.mem.startsWith(u8, name, ".dgfs-backend-id.tmp.") or
+                                    std.mem.startsWith(u8, name, ".dgfs-obj-") or
                                     std.mem.indexOf(u8, name, ".gfs-conflict-") != null)
                                 {
                                     skip = true;
+                                } else if (bid_opt) |bid| {
+                                    if (self.fs.wasRecentlyMutatedByGfs(bid, name)) skip = true;
                                 }
                             }
                             if (!skip) {
                                 stats.watch_inotify_events.inc();
-                                if (self.backendForWd(ev.wd)) |bid| {
+                                if (bid_opt) |bid| {
                                     var seen = false;
                                     for (triggered[0..triggered_len]) |t| if (t == bid) {
                                         seen = true;

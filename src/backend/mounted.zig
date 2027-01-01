@@ -82,8 +82,7 @@ pub const MountedBackend = struct {
         const fd: linux.fd_t = @intCast(rc);
         errdefer _ = linux.close(fd);
 
-        // Probe filesystem magic via fstatfs(2) (f_type is the first word of struct statfs).
-        const KernelStatFs = extern struct { f_type: isize, rest: [15]isize };
+        // Probe filesystem magic via fstatfs(2).
         var stfs: KernelStatFs = std.mem.zeroes(KernelStatFs);
         const sfs_rc = linux.syscall2(.fstatfs, @as(usize, @intCast(fd)), @intFromPtr(&stfs));
         const mclass: backend_mod.FsMountClass = if (linux.errno(sfs_rc) == .SUCCESS)
@@ -106,6 +105,7 @@ pub const MountedBackend = struct {
                 .supports_punch_hole = true,
                 .supports_local_inotify = !is_remote,
                 .is_remote = is_remote,
+                .has_native_posix_perms = true,
             },
         };
         return self;
@@ -125,10 +125,15 @@ pub const MountedBackend = struct {
         .unlinkNative = unlinkNative,
         .rmdirNative = rmdirNative,
         .renameNative = renameNative,
+        .exchangeNative = exchangeNative,
         .truncateNative = truncateNative,
         .fsyncNative = fsyncNative,
         .punchHoleNative = punchHoleNative,
+        .fallocateNative = fallocateNative,
         .listDir = listDir,
+        .openNativeFd = openNativeFd,
+        .setMetaNative = setMetaNative,
+        .statfsNative = statfsNative,
         .deinit = deinitErased,
     };
 
@@ -167,6 +172,15 @@ pub const MountedBackend = struct {
         const rc = linux.openat(self.root_fd, pz.ptr, flags, mode);
         if (linux.errno(rc) != .SUCCESS) return errors.fromErrno(linux.errno(rc));
         return @intCast(rc);
+    }
+
+    fn openNativeFd(ptr: *anyopaque, rel_path: []const u8, writable: bool) errors.Error!linux.fd_t {
+        const self = of(ptr);
+        return self.openRel(rel_path, .{
+            .ACCMODE = if (writable) .RDWR else .RDONLY,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        }, 0);
     }
 
     fn readRange(ptr: *anyopaque, _: Io, rel_path: []const u8, offset: u64, dst: []u8) errors.Error!usize {
@@ -229,10 +243,37 @@ pub const MountedBackend = struct {
             .uid = stx.uid,
             .gid = stx.gid,
             .is_dir = (stx.mode & linux.S.IFMT) == linux.S.IFDIR,
+            .has_explicit_meta = true,
         };
         const etag = std.fmt.bufPrint(&out.etag_buf, "{x}:{x}:{x}", .{ stx.ino, out.mtime_ns, stx.size }) catch "";
         out.etag_len = @intCast(etag.len);
         return out;
+    }
+
+    fn setMetaNative(ptr: *anyopaque, _: Io, rel_path: []const u8, meta: backend_mod.PosixMeta) errors.Error!void {
+        const self = of(ptr);
+        const is_root = (linux.geteuid() == 0);
+        // Apply chown BEFORE chmod so Linux chown does not strip S_ISUID|S_ISGID!
+        // Best-effort on EOPNOTSUPP/EPERM/EROFS/EINVAL/ACCES (e.g. NFS root_squash
+        // or non-Unix SMB shares) so TiKV stays authoritative without breaking POSIX.
+        if (rel_path.len == 0) {
+            const eff_mode: linux.mode_t = @intCast(if (is_root) (meta.mode & 0o7777) else ((meta.mode & 0o7777) | 0o700));
+            _ = linux.fchown(self.root_fd, meta.uid, meta.gid);
+            _ = linux.fchmod(self.root_fd, eff_mode);
+            return;
+        }
+        var buf: [linux.PATH_MAX]u8 = undefined;
+        const pz = try toPathZ(rel_path, &buf);
+        const eff_mode: linux.mode_t = if (is_root)
+            @intCast(meta.mode & 0o7777)
+        else blk: {
+            var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+            const is_dir = linux.errno(linux.statx(self.root_fd, pz.ptr, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &stx)) == .SUCCESS and
+                (stx.mode & linux.S.IFMT) == linux.S.IFDIR;
+            break :blk @intCast((meta.mode & 0o7777) | @as(u32, if (is_dir) 0o700 else 0o600));
+        };
+        _ = linux.fchownat(self.root_fd, pz.ptr, meta.uid, meta.gid, linux.AT.SYMLINK_NOFOLLOW);
+        _ = linux.fchmodat(self.root_fd, pz.ptr, eff_mode);
     }
 
     fn createNative(ptr: *anyopaque, _: Io, rel_path: []const u8, mode: u32) errors.Error!void {
@@ -280,6 +321,31 @@ pub const MountedBackend = struct {
         if (linux.errno(rc) != .SUCCESS) return errors.fromErrno(linux.errno(rc));
     }
 
+    fn exchangeNative(ptr: *anyopaque, io: Io, a_rel: []const u8, b_rel: []const u8) errors.Error!void {
+        const self = of(ptr);
+        var a_buf: [linux.PATH_MAX]u8 = undefined;
+        var b_buf: [linux.PATH_MAX]u8 = undefined;
+        const a_z = try toPathZ(a_rel, &a_buf);
+        const b_z = try toPathZ(b_rel, &b_buf);
+        try self.ensureParentDirs(a_rel);
+        try self.ensureParentDirs(b_rel);
+        const rc = linux.renameat2(self.root_fd, a_z.ptr, self.root_fd, b_z.ptr, .{ .EXCHANGE = true });
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return;
+        if (e == .INVAL or e == .OPNOTSUPP or e == .NOSYS) {
+            // 3-step tmp rename fallback for NFSv3/v4 mounts without RENAME_EXCHANGE.
+            var tmp_buf: [64]u8 = undefined;
+            const tmp_rel = std.fmt.bufPrint(&tmp_buf, ".dgfs-obj-xchg-{x:0>16}", .{@intFromPtr(a_rel.ptr) ^ @as(usize, a_rel.len)}) catch return error.InvalidArgument;
+            try renameNative(ptr, io, a_rel, tmp_rel);
+            renameNative(ptr, io, b_rel, a_rel) catch |err| {
+                renameNative(ptr, io, tmp_rel, a_rel) catch {};
+                return err;
+            };
+            return renameNative(ptr, io, tmp_rel, b_rel);
+        }
+        return errors.fromErrno(e);
+    }
+
     fn truncateNative(ptr: *anyopaque, _: Io, rel_path: []const u8, size: u64) errors.Error!void {
         const self = of(ptr);
         const fd = try self.openRel(rel_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
@@ -320,6 +386,26 @@ pub const MountedBackend = struct {
             return;
         }
         return errors.fromErrno(e);
+    }
+
+    fn fallocateNative(ptr: *anyopaque, io: Io, rel_path: []const u8, mode: u32, offset: u64, len: u64) errors.Error!void {
+        if (len == 0) return error.InvalidArgument;
+        if (offset > std.math.maxInt(i64) or len > std.math.maxInt(i64) or offset +| len > std.math.maxInt(i64)) {
+            return error.FileTooBig;
+        }
+        const self = of(ptr);
+        const fd = try self.openRel(rel_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+        defer _ = linux.close(fd);
+        while (true) {
+            const rc = linux.fallocate(fd, @intCast(mode), @intCast(offset), @intCast(len));
+            const e = linux.errno(rc);
+            if (e == .INTR) continue;
+            if (e == .SUCCESS) return;
+            if ((e == .OPNOTSUPP or e == .NOSYS) and (mode & (FALLOC_FL_PUNCH_HOLE | 0x10)) != 0) {
+                return punchHoleNative(ptr, io, rel_path, offset, len);
+            }
+            return errors.fromErrno(e);
+        }
     }
 
     fn listDir(ptr: *anyopaque, _: Io, gpa: Allocator, rel_dir: []const u8) errors.Error!backend_mod.ListDirResult {
@@ -364,6 +450,45 @@ pub const MountedBackend = struct {
             }
         }
         return out;
+    }
+
+    const KernelStatFs = extern struct {
+        f_type: isize,
+        f_bsize: isize,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_fsid: [2]i32,
+        f_namelen: isize,
+        f_frsize: isize,
+        f_flags: isize,
+        f_spare: [4]isize,
+    };
+    comptime {
+        std.debug.assert(@sizeOf(KernelStatFs) == 120);
+    }
+
+    fn statfsNative(ptr: *anyopaque, _: Io) errors.Error!backend_mod.NativeStatfs {
+        const self = of(ptr);
+        var stfs: KernelStatFs = std.mem.zeroes(KernelStatFs);
+        const rc = linux.syscall2(.fstatfs, @as(usize, @intCast(self.root_fd)), @intFromPtr(&stfs));
+        if (linux.errno(rc) != .SUCCESS) return errors.fromErrno(linux.errno(rc));
+        const unit: u64 = if (stfs.f_frsize > 0) @intCast(stfs.f_frsize) else if (stfs.f_bsize > 0) @intCast(stfs.f_bsize) else 4096;
+        const to4k = struct {
+            fn f(v: u64, u: u64) u64 {
+                return @intCast(@min((@as(u128, v) * @as(u128, u)) / 4096, std.math.maxInt(u64)));
+            }
+        }.f;
+        return .{
+            .blocks = to4k(stfs.f_blocks, unit),
+            .bfree = to4k(stfs.f_bfree, unit),
+            .bavail = to4k(stfs.f_bavail, unit),
+            .files = if (stfs.f_files > 0) stfs.f_files else (1 << 24),
+            .ffree = if (stfs.f_files > 0) stfs.f_ffree else (1 << 23),
+            .fsid = stfs.f_fsid,
+        };
     }
 };
 

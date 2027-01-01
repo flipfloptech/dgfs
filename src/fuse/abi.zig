@@ -97,13 +97,15 @@ pub const FUSE_CACHE_SYMLINKS: u64 = 1 << 23;
 pub const FUSE_NO_OPENDIR_SUPPORT: u64 = 1 << 24;
 pub const FUSE_EXPLICIT_INVAL_DATA: u64 = 1 << 25;
 pub const FUSE_MAP_ALIGNMENT: u64 = 1 << 26;
-/// uapi 7.33: the 16-byte `fuse_setxattr_in`; never negotiated.
-pub const FUSE_SETXATTR_EXT: u64 = 1 << 27;
+/// uapi 7.32: kernel auto-mount directory submounts.
+pub const FUSE_SUBMOUNTS: u64 = 1 << 27;
 /// Linux ≥ 5.11 (uapi 7.33): the daemon owns suid/sgid/caps clearing.
 /// Measured motive: without it the kernel sends `GETXATTR("security.
 /// capability")` once per `write(2)` — half of a write-syscall-bound
 /// stream's requests (fuse_abi_session.md §13).
 pub const FUSE_HANDLE_KILLPRIV_V2: u64 = 1 << 28;
+/// uapi 7.33: the 16-byte `fuse_setxattr_in_ext` carrying `FUSE_SETXATTR_ACL_KILL_SGID`.
+pub const FUSE_SETXATTR_EXT: u64 = 1 << 29;
 /// uapi 7.36: `flags2` is valid in `fuse_init_in` and applied from
 /// `fuse_init_out`. Without it the kernel DISCARDS our `flags2`.
 pub const FUSE_INIT_EXT: u64 = 1 << 30;
@@ -405,6 +407,52 @@ pub const fuse_attr_out = extern struct {
     attr: fuse_attr,
 };
 
+pub const fuse_sx_time = extern struct {
+    tv_sec: i64,
+    tv_nsec: u32,
+    __reserved: i32 = 0,
+};
+
+pub const fuse_statx = extern struct {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    __spare0: [1]u16 = @splat(0),
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    atime: fuse_sx_time,
+    btime: fuse_sx_time,
+    ctime: fuse_sx_time,
+    mtime: fuse_sx_time,
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32 = 0,
+    dev_minor: u32 = 0,
+    __spare2: [14]u64 = @splat(0),
+};
+
+pub const fuse_statx_in = extern struct {
+    getattr_flags: u32,
+    reserved: u32,
+    fh: u64,
+    sx_flags: u32,
+    sx_mask: u32,
+};
+
+pub const fuse_statx_out = extern struct {
+    attr_valid: u64,
+    attr_valid_nsec: u32,
+    flags: u32 = 0,
+    spare: [2]u64 = @splat(0),
+    stat: fuse_statx,
+};
+
 pub const fuse_statfs_out = extern struct {
     st: fuse_kstatfs,
 };
@@ -513,8 +561,10 @@ pub const fuse_fsync_in = extern struct { fh: u64, fsync_flags: u32, padding: u3
 /// FUSE_SYNCFS's body: padding alone (the request names no file — its
 /// nodeid is the root's).
 pub const fuse_syncfs_in = extern struct { padding: u64 };
-/// The 8-byte form (`FUSE_SETXATTR_EXT` never negotiated); `name\0value` follow.
+/// The 8-byte compat form; `name\0value` follow.
 pub const fuse_setxattr_in = extern struct { size: u32, flags: u32 };
+/// The 16-byte extended form (`FUSE_SETXATTR_EXT`, uapi 7.33); carries `FUSE_SETXATTR_ACL_KILL_SGID`.
+pub const fuse_setxattr_in_ext = extern struct { size: u32, flags: u32, setxattr_flags: u32, padding: u32 };
 /// Name follows for GETXATTR, nothing for LISTXATTR.
 pub const fuse_getxattr_in = extern struct { size: u32, padding: u32 };
 pub const fuse_lk_in = extern struct { fh: u64, owner: u64, lk: fuse_file_lock, lk_flags: u32, padding: u32 };
@@ -718,6 +768,10 @@ comptime {
     assertLayout(fuse_forget_one, 16, .{ .{ "nodeid", 0 }, .{ "nlookup", 8 } });
     assertLayout(fuse_batch_forget_in, 8, .{ .{ "count", 0 }, .{ "dummy", 4 } });
     assertLayout(fuse_getattr_in, 16, .{ .{ "getattr_flags", 0 }, .{ "dummy", 4 }, .{ "fh", 8 } });
+    assertLayout(fuse_sx_time, 16, .{ .{ "tv_sec", 0 }, .{ "tv_nsec", 8 }, .{ "__reserved", 12 } });
+    assertLayout(fuse_statx, 256, .{ .{ "mask", 0 }, .{ "blksize", 4 }, .{ "attributes", 8 }, .{ "nlink", 16 }, .{ "uid", 20 }, .{ "gid", 24 }, .{ "mode", 28 }, .{ "ino", 32 }, .{ "size", 40 }, .{ "blocks", 48 }, .{ "attributes_mask", 56 }, .{ "atime", 64 }, .{ "btime", 80 }, .{ "ctime", 96 }, .{ "mtime", 112 }, .{ "rdev_major", 128 }, .{ "rdev_minor", 132 } });
+    assertLayout(fuse_statx_in, 24, .{ .{ "getattr_flags", 0 }, .{ "reserved", 4 }, .{ "fh", 8 }, .{ "sx_flags", 16 }, .{ "sx_mask", 20 } });
+    assertLayout(fuse_statx_out, 288, .{ .{ "attr_valid", 0 }, .{ "attr_valid_nsec", 8 }, .{ "flags", 12 }, .{ "spare", 16 }, .{ "stat", 32 } });
     assertLayout(fuse_mknod_in, 16, .{ .{ "mode", 0 }, .{ "rdev", 4 }, .{ "umask", 8 }, .{ "padding", 12 } });
     assertLayout(fuse_mkdir_in, 8, .{ .{ "mode", 0 }, .{ "umask", 4 } });
     assertLayout(fuse_rename_in, 8, .{.{ "newdir", 0 }});
@@ -733,6 +787,7 @@ comptime {
     assertLayout(fuse_fsync_in, 16, .{ .{ "fh", 0 }, .{ "fsync_flags", 8 }, .{ "padding", 12 } });
     assertLayout(fuse_syncfs_in, 8, .{.{ "padding", 0 }});
     assertLayout(fuse_setxattr_in, 8, .{ .{ "size", 0 }, .{ "flags", 4 } });
+    assertLayout(fuse_setxattr_in_ext, 16, .{ .{ "size", 0 }, .{ "flags", 4 }, .{ "setxattr_flags", 8 }, .{ "padding", 12 } });
     assertLayout(fuse_getxattr_in, 8, .{ .{ "size", 0 }, .{ "padding", 4 } });
     assertLayout(fuse_lk_in, 48, .{ .{ "fh", 0 }, .{ "owner", 8 }, .{ "lk", 16 }, .{ "lk_flags", 40 }, .{ "padding", 44 } });
     assertLayout(fuse_access_in, 8, .{ .{ "mask", 0 }, .{ "padding", 4 } });
@@ -825,11 +880,12 @@ const testing = std.testing;
 /// Every wire struct, for the totality sweeps.
 const all_structs = .{
     fuse_in_header,           fuse_out_header,             fuse_attr,                   fuse_kstatfs,                fuse_entry_out,
-    fuse_attr_out,            fuse_statfs_out,             fuse_file_lock,              fuse_init_in,                fuse_init_out,
-    fuse_forget_in,           fuse_forget_one,             fuse_batch_forget_in,        fuse_getattr_in,             fuse_mknod_in,
-    fuse_mkdir_in,            fuse_rename_in,              fuse_rename2_in,             fuse_link_in,                fuse_setattr_in,
-    fuse_open_in,             fuse_create_in,              fuse_release_in,             fuse_flush_in,               fuse_read_in,
-    fuse_write_in,            fuse_fsync_in,               fuse_syncfs_in,              fuse_setxattr_in,            fuse_getxattr_in,
+    fuse_attr_out,            fuse_sx_time,                fuse_statx,                  fuse_statx_in,               fuse_statx_out,
+    fuse_statfs_out,          fuse_file_lock,              fuse_init_in,                fuse_init_out,               fuse_forget_in,
+    fuse_forget_one,          fuse_batch_forget_in,        fuse_getattr_in,             fuse_mknod_in,               fuse_mkdir_in,
+    fuse_rename_in,           fuse_rename2_in,             fuse_link_in,                fuse_setattr_in,             fuse_open_in,
+    fuse_create_in,           fuse_release_in,             fuse_flush_in,               fuse_read_in,                fuse_write_in,
+    fuse_fsync_in,            fuse_syncfs_in,              fuse_setxattr_in,            fuse_setxattr_in_ext,        fuse_getxattr_in,
     fuse_lk_in,               fuse_access_in,              fuse_interrupt_in,           fuse_bmap_in,                fuse_ioctl_in,
     fuse_poll_in,             fuse_fallocate_in,           fuse_notify_retrieve_in,     fuse_lseek_in,               fuse_copy_file_range_in,
     fuse_open_out,            fuse_write_out,              fuse_getxattr_out,           fuse_lk_out,                 fuse_bmap_out,
@@ -900,7 +956,9 @@ test "capability bits: OVER_IO_URING = 1<<41 = flags2 bit 9; INIT_EXT 1<<30; KIL
     try testing.expectEqual(@as(u64, 1) << 41, FUSE_OVER_IO_URING);
     try testing.expectEqual(@as(u32, 1 << 9), flags2Of(FUSE_OVER_IO_URING));
     try testing.expectEqual(@as(u64, 1 << 30), FUSE_INIT_EXT);
+    try testing.expectEqual(@as(u64, 1 << 29), FUSE_SETXATTR_EXT);
     try testing.expectEqual(@as(u64, 1 << 28), FUSE_HANDLE_KILLPRIV_V2);
+    try testing.expectEqual(@as(u64, 1 << 27), FUSE_SUBMOUNTS);
     try testing.expectEqual(@as(u64, 1 << 19), FUSE_HANDLE_KILLPRIV);
     try testing.expectEqual(@as(u64, 1 << 1), FUSE_POSIX_LOCKS);
     try testing.expectEqual(@as(u64, 1 << 10), FUSE_FLOCK_LOCKS);

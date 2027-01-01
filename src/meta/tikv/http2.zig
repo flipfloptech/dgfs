@@ -658,6 +658,7 @@ pub const H2ClientConn = struct {
         var data_buf: std.ArrayList(u8) = .empty;
         defer data_buf.deinit(gpa);
         var grpc_status: u32 = 0;
+        var stream_rx_consumed: u32 = 0;
 
         while (true) {
             const frame = try readFrame(&self.stream, io, gpa);
@@ -708,7 +709,9 @@ pub const H2ClientConn = struct {
                     if (frame.header.stream_id != sid) continue;
                     const chunk = stripDataPadding(frame.header.flags, frame.payload) catch return error.ProtocolError;
                     try data_buf.appendSlice(gpa, chunk);
-                    self.rx_window_consumed +|= @intCast(frame.payload.len);
+                    const flen: u32 = @intCast(frame.payload.len);
+                    self.rx_window_consumed +|= flen;
+                    stream_rx_consumed +|= flen;
                     // Batch connection WINDOW_UPDATE every 1 MiB (out of 4 MiB window) instead of per-frame!
                     if (self.rx_window_consumed >= 1024 * 1024) {
                         var wu: [4]u8 = undefined;
@@ -720,6 +723,18 @@ pub const H2ClientConn = struct {
                             .flags = 0,
                             .stream_id = 0,
                         }, &wu);
+                    }
+                    // RFC 7540 §6.9: MUST also replenish per-stream window on large responses (> 4 MiB)!
+                    if ((frame.header.flags & FLAG_END_STREAM) == 0 and stream_rx_consumed >= 1024 * 1024) {
+                        var swu: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &swu, stream_rx_consumed, .big);
+                        stream_rx_consumed = 0;
+                        try writeFrame(&self.stream, io, .{
+                            .length = 4,
+                            .frame_type = .window_update,
+                            .flags = 0,
+                            .stream_id = sid,
+                        }, &swu);
                     }
                     if ((frame.header.flags & FLAG_END_STREAM) != 0) break;
                 },
@@ -824,6 +839,144 @@ test "HTTP/2 FrameHeader, gRPC envelope, and HPACK round-trip cleanly" {
     const huff_www = try decodeHuffman(gpa, &.{ 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff });
     defer gpa.free(huff_www);
     try testing.expectEqualStrings("www.example.com", huff_www);
+}
+
+test "H2ClientConn: large >4 MiB unary response sends per-stream WINDOW_UPDATE and never deadlocks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const linux = std.os.linux;
+
+    const bind_addr = try Io.net.IpAddress.parseLiteral("127.0.0.1:0");
+    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const PAYLOAD_LEN: usize = 5 * 1024 * 1024; // > 4 MiB SETTINGS_INITIAL_WINDOW_SIZE
+
+    const ServerCtx = struct {
+        srv: *Io.net.Server,
+        gpa: Allocator,
+        saw_stream_wu: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            const sio = testing.io;
+            var stream = ctx.srv.accept(sio) catch return;
+            defer stream.close(sio);
+
+            // 1. Read client HTTP/2 preface.
+            var pre: [CLIENT_PREFACE.len]u8 = undefined;
+            readExactStream(&stream, sio, &pre) catch return;
+
+            // 2. Read client SETTINGS, initial conn WINDOW_UPDATE, HEADERS, DATA.
+            var conn_win: i64 = 65535;
+            var init_stream_win: i64 = 65535;
+            var req_sid: u31 = 0;
+            while (true) {
+                const f = readFrame(&stream, sio, ctx.gpa) catch return;
+                defer f.deinit(ctx.gpa);
+                switch (f.header.frame_type) {
+                    .settings => {
+                        if ((f.header.flags & FLAG_ACK) == 0) {
+                            var off: usize = 0;
+                            while (off + 6 <= f.payload.len) : (off += 6) {
+                                const id = std.mem.readInt(u16, f.payload[off..][0..2], .big);
+                                const val = std.mem.readInt(u32, f.payload[off + 2 ..][0..4], .big);
+                                if (id == 0x0004) init_stream_win = @intCast(val);
+                            }
+                            writeFrame(&stream, sio, .{ .length = 0, .frame_type = .settings, .flags = FLAG_ACK, .stream_id = 0 }, &.{}) catch return;
+                        }
+                    },
+                    .window_update => {
+                        if (f.payload.len == 4) {
+                            const inc = std.mem.readInt(u32, f.payload[0..4], .big) & 0x7FFF_FFFF;
+                            if (f.header.stream_id == 0) conn_win += @intCast(inc);
+                        }
+                    },
+                    .headers => {
+                        req_sid = f.header.stream_id;
+                        if ((f.header.flags & FLAG_END_STREAM) != 0) break;
+                    },
+                    .data => {
+                        if ((f.header.flags & FLAG_END_STREAM) != 0) break;
+                    },
+                    else => {},
+                }
+            }
+
+            // 3. Send response HEADERS, then stream 5 MiB gRPC message enforcing BOTH conn & stream flow control!
+            const rh = encodeGrpcResponseHeaders(ctx.gpa) catch return;
+            defer ctx.gpa.free(rh);
+            writeFrame(&stream, sio, .{ .length = @intCast(rh.len), .frame_type = .headers, .flags = FLAG_END_HEADERS, .stream_id = req_sid }, rh) catch return;
+
+            const body = ctx.gpa.alloc(u8, PAYLOAD_LEN) catch return;
+            defer ctx.gpa.free(body);
+            @memset(body, 0xAB);
+            const grpc_msg = encodeGrpcMessage(ctx.gpa, body) catch return;
+            defer ctx.gpa.free(grpc_msg);
+
+            var stream_win: i64 = init_stream_win;
+            var pos: usize = 0;
+            while (pos < grpc_msg.len) {
+                const take = @min(grpc_msg.len - pos, 64 * 1024);
+                while (stream_win < @as(i64, @intCast(take)) or conn_win < @as(i64, @intCast(take))) {
+                    var pfd = [_]linux.pollfd{.{ .fd = stream.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+                    const prc = linux.poll(&pfd, 1, 250);
+                    if (prc <= 0) {
+                        // Timed out waiting for client WINDOW_UPDATE -> send RST_STREAM so client fails cleanly!
+                        var rst: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &rst, 3, .big); // FLOW_CONTROL_ERROR
+                        writeFrame(&stream, sio, .{ .length = 4, .frame_type = .rst_stream, .flags = 0, .stream_id = req_sid }, &rst) catch {};
+                        return;
+                    }
+                    const f = readFrame(&stream, sio, ctx.gpa) catch return;
+                    defer f.deinit(ctx.gpa);
+                    if (f.header.frame_type == .window_update and f.payload.len == 4) {
+                        const inc = std.mem.readInt(u32, f.payload[0..4], .big) & 0x7FFF_FFFF;
+                        if (f.header.stream_id == 0) {
+                            conn_win += @intCast(inc);
+                        } else if (f.header.stream_id == req_sid) {
+                            stream_win += @intCast(inc);
+                            ctx.saw_stream_wu.store(true, .release);
+                        }
+                    }
+                }
+                writeFrame(&stream, sio, .{
+                    .length = @intCast(take),
+                    .frame_type = .data,
+                    .flags = 0,
+                    .stream_id = req_sid,
+                }, grpc_msg[pos..][0..take]) catch return;
+                stream_win -= @intCast(take);
+                conn_win -= @intCast(take);
+                pos += take;
+            }
+            const tr = encodeGrpcTrailers(ctx.gpa, 0, "") catch return;
+            defer ctx.gpa.free(tr);
+            writeFrame(&stream, sio, .{ .length = @intCast(tr.len), .frame_type = .headers, .flags = FLAG_END_HEADERS | FLAG_END_STREAM, .stream_id = req_sid }, tr) catch return;
+            // Drain client WINDOW_UPDATEs until client closes cleanly (avoid TCP RST mid-read!).
+            while (true) {
+                var pfd = [_]linux.pollfd{.{ .fd = stream.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+                if (linux.poll(&pfd, 1, 2000) <= 0) break;
+                const f = readFrame(&stream, sio, ctx.gpa) catch break;
+                f.deinit(ctx.gpa);
+            }
+        }
+    };
+
+    var sctx: ServerCtx = .{ .srv = &server, .gpa = gpa };
+    const th = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+    defer th.join();
+
+    var addr_buf: [64]u8 = undefined;
+    const addr_str = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
+    const conn = try H2ClientConn.connect(gpa, io, addr_str);
+    defer conn.close(io);
+
+    const res = try conn.unaryCall(io, gpa, "/tikvpb.Tikv/KvScan", "req");
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), res.grpc_status);
+    try testing.expectEqual(PAYLOAD_LEN, res.payload.len);
+    try testing.expect(sctx.saw_stream_wu.load(.acquire));
 }
 
 fn h2DecodersFuzz(_: void, smith: *std.testing.Smith) !void {

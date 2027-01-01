@@ -116,9 +116,15 @@ pub const LockManager = struct {
     inodes: std.AutoHashMapUnmanaged(u64, InodeLocks) = .empty,
     /// Atomic fast-path flag: when 0, `FUSE_FLUSH` / `FUSE_RELEASE` skip lock table completely!
     active_count: std.atomic.Value(u64) = .init(0),
+    /// Bounded ring of `FUSE_INTERRUPT(unique)` ids that arrived before an async
+    /// `FUSE_SETLKW` worker thread entered `setLockWait` (protected by `mutex`).
+    early_cancels: [EARLY_CANCEL_CAP]u64 = @splat(0),
+    early_cancel_next: usize = 0,
     /// Failover Lock Grace Period: refuses new conflicting locks until grace ends;
     /// live clients call `reclaimLock` during grace to restore TiKV-persisted locks.
     in_grace_period: bool = false,
+
+    const EARLY_CANCEL_CAP: usize = 128;
 
     pub fn init(gpa: Allocator) LockManager {
         return .{ .gpa = gpa };
@@ -207,6 +213,11 @@ pub const LockManager = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
+        if (self.consumeEarlyCancelLocked(unique_id)) {
+            stats.lock_setlkw_interrupts.inc();
+            return error.Interrupted;
+        }
+
         while (true) {
             const il = try self.getOrCreateInodeLocked(ino);
             const conflict = if (self.in_grace_period) null else findConflict(il.listForConst(req.kind), req);
@@ -251,10 +262,56 @@ pub const LockManager = struct {
         }
     }
 
-    /// `FUSE_INTERRUPT(unique_id)`: cancel a blocked `FUSE_SETLKW` waiter -> `EINTR`.
+    /// Cancel an already-parked `FUSE_SETLKW` waiter without recording an early cancel.
+    pub fn cancelLiveWaiter(self: *LockManager, io: Io, unique_id: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.cancelLiveWaiterLocked(io, unique_id);
+    }
+
+    /// Record a `FUSE_INTERRUPT(unique_id)` that arrived before `setLockWait` entered.
+    pub fn recordEarlyCancel(self: *LockManager, io: Io, unique_id: u64) void {
+        if (unique_id == 0) return;
+        self.mutex.lockUncancelable(io);
+        self.recordEarlyCancelLocked(unique_id);
+        self.mutex.unlock(io);
+    }
+
+    /// Consume a previously recorded early `FUSE_INTERRUPT(unique_id)`.
+    pub fn consumeEarlyCancel(self: *LockManager, io: Io, unique_id: u64) bool {
+        if (unique_id == 0) return false;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.consumeEarlyCancelLocked(unique_id);
+    }
+
+    /// `FUSE_INTERRUPT(unique_id)`: cancel a blocked `FUSE_SETLKW` waiter -> `EINTR`,
+    /// or remember `unique_id` if the interrupt beat an async worker thread into `setLockWait`.
     pub fn cancelWaiter(self: *LockManager, io: Io, unique_id: u64) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (self.cancelLiveWaiterLocked(io, unique_id)) return true;
+        if (unique_id != 0) {
+            self.recordEarlyCancelLocked(unique_id);
+            return true;
+        }
+        return false;
+    }
+
+    /// Cancel and wake every blocked waiter across all inodes (used on unmount shutdown).
+    pub fn cancelAllWaiters(self: *LockManager, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var it = self.inodes.valueIterator();
+        while (it.next()) |il| {
+            for (il.waiters.items) |w| {
+                w.cancelled = true;
+                w.cond.signal(io);
+            }
+        }
+    }
+
+    fn cancelLiveWaiterLocked(self: *LockManager, io: Io, unique_id: u64) bool {
         var it = self.inodes.valueIterator();
         while (it.next()) |il| {
             for (il.waiters.items) |w| {
@@ -263,6 +320,26 @@ pub const LockManager = struct {
                     w.cond.signal(io);
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    fn recordEarlyCancelLocked(self: *LockManager, unique_id: u64) void {
+        if (unique_id == 0) return;
+        for (self.early_cancels) |existing| {
+            if (existing == unique_id) return;
+        }
+        self.early_cancels[self.early_cancel_next] = unique_id;
+        self.early_cancel_next = (self.early_cancel_next + 1) % EARLY_CANCEL_CAP;
+    }
+
+    fn consumeEarlyCancelLocked(self: *LockManager, unique_id: u64) bool {
+        if (unique_id == 0) return false;
+        for (&self.early_cancels) |*slot| {
+            if (slot.* == unique_id) {
+                slot.* = 0;
+                return true;
             }
         }
         return false;
@@ -313,14 +390,18 @@ pub const LockManager = struct {
         return gop.value_ptr;
     }
 
+    /// POSIX `F_GETLK` returns the conflicting lock with the LOWEST `start` offset.
     fn findConflict(locks: []const LockDesc, req: LockReq) ?LockDesc {
+        var best: ?LockDesc = null;
         for (locks) |lk| {
             if (lk.owner.eql(req.owner)) continue;
             if (!lk.overlaps(req.start, req.end)) continue;
             if (lk.lock_type == F_RDLCK and req.lock_type == F_RDLCK) continue;
-            return lk;
+            if (best == null or lk.start < best.?.start) {
+                best = lk;
+            }
         }
-        return null;
+        return best;
     }
 
     /// Exact POSIX range removal/splitting for `owner` over `[start, end]`.
@@ -358,15 +439,34 @@ pub const LockManager = struct {
     }
 
     fn applyLockLocked(self: *LockManager, il: *InodeLocks, req: LockReq) errors.Error!void {
-        // Replace any existing ranges belonging to this exact owner overlapping [start, end].
+        // Replace any existing ranges belonging to this exact owner overlapping [start, end],
+        // and coalesce adjacent locks of the same (owner, lock_type) per POSIX fcntl(2)!
         try self.removeRangeLocked(il, req.kind, req.owner, req.start, req.end);
         const list = il.listFor(req.kind);
+        var merged_start = req.start;
+        var merged_end = req.end;
+        var i: usize = 0;
+        while (i < list.items.len) {
+            const lk = list.items[i];
+            if (lk.owner.eql(req.owner) and lk.lock_type == req.lock_type) {
+                const adj_left = (lk.end != std.math.maxInt(u64) and lk.end + 1 == merged_start);
+                const adj_right = (merged_end != std.math.maxInt(u64) and merged_end + 1 == lk.start);
+                if (adj_left or adj_right) {
+                    merged_start = @min(merged_start, lk.start);
+                    merged_end = @max(merged_end, lk.end);
+                    _ = list.swapRemove(i);
+                    _ = self.active_count.fetchSub(1, .acq_rel);
+                    continue;
+                }
+            }
+            i += 1;
+        }
         list.append(self.gpa, .{
             .owner = req.owner,
             .pid = req.pid,
             .lock_type = req.lock_type,
-            .start = req.start,
-            .end = req.end,
+            .start = merged_start,
+            .end = merged_end,
         }) catch return error.OutOfMemory;
         _ = self.active_count.fetchAdd(1, .acq_rel);
     }
@@ -381,7 +481,7 @@ pub const LockManager = struct {
             var it = self.inodes.valueIterator();
             outer: while (it.next()) |il| {
                 for (il.waiters.items) |w| {
-                    if (w.req.owner.eql(cur) and !w.cancelled) {
+                    if (w.req.owner.eql(cur) and !w.cancelled and !w.done) {
                         next = w.blocking_owner;
                         break :outer;
                     }
@@ -570,6 +670,147 @@ test "LockManager: POSIX byte-range splitting, F_GETLK, SETLKW wake, FUSE_INTERR
     const jdec = try LockJournalRecord.decode(&jbuf);
     try testing.expectEqual(@as(u64, 99), jdec.ino);
     try testing.expectEqual(@as(u64, 4095), jdec.req.end);
+}
+
+test "LockManager fcntl11 regression: F_GETLK returns lowest-start conflict and coalesces adjacent same-type locks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var lm = LockManager.init(gpa);
+    defer lm.deinit();
+
+    const p1: LockOwner = .{ .member_id = 1, .owner_id = 100 };
+    const p2: LockOwner = .{ .member_id = 1, .owner_id = 200 };
+
+    // 1. Block 1 (fcntl11): WRLCK [10..14], then RDLCK [1..5].
+    //    F_GETLK(WRLCK, [0..∞]) from p2 MUST return RDLCK [1..5] (lowest start), NOT WRLCK [10..14]!
+    try lm.setLock(io, 42, .{ .owner = p1, .pid = 100, .lock_type = F_WRLCK, .start = 10, .end = 14 });
+    try lm.setLock(io, 42, .{ .owner = p1, .pid = 100, .lock_type = F_RDLCK, .start = 1, .end = 5 });
+
+    const g1 = lm.getLock(io, 42, .{ .owner = p2, .pid = 200, .lock_type = F_WRLCK, .start = 0, .end = std.math.maxInt(u64) });
+    try testing.expectEqual(F_RDLCK, g1.lock_type);
+    try testing.expectEqual(@as(u64, 1), g1.start);
+    try testing.expectEqual(@as(u64, 5), g1.end);
+
+    const g2 = lm.getLock(io, 42, .{ .owner = p2, .pid = 200, .lock_type = F_WRLCK, .start = 6, .end = std.math.maxInt(u64) });
+    try testing.expectEqual(F_WRLCK, g2.lock_type);
+    try testing.expectEqual(@as(u64, 10), g2.start);
+    try testing.expectEqual(@as(u64, 14), g2.end);
+
+    // 2. Adjacent same-type locks MUST coalesce: [1..5] RDLCK + [6..9] RDLCK -> [1..9] RDLCK!
+    try lm.setLock(io, 42, .{ .owner = p1, .pid = 100, .lock_type = F_RDLCK, .start = 6, .end = 9 });
+    const g3 = lm.getLock(io, 42, .{ .owner = p2, .pid = 200, .lock_type = F_WRLCK, .start = 0, .end = std.math.maxInt(u64) });
+    try testing.expectEqual(F_RDLCK, g3.lock_type);
+    try testing.expectEqual(@as(u64, 1), g3.start);
+    try testing.expectEqual(@as(u64, 9), g3.end);
+
+    // 3. Block 3 (fcntl11): WRLCK [10..14], then overlapping RDLCK [5..10] -> RDLCK [1..10] + WRLCK [11..14]!
+    try lm.setLock(io, 42, .{ .owner = p1, .pid = 100, .lock_type = F_RDLCK, .start = 5, .end = 10 });
+    const g4 = lm.getLock(io, 42, .{ .owner = p2, .pid = 200, .lock_type = F_WRLCK, .start = 0, .end = std.math.maxInt(u64) });
+    try testing.expectEqual(F_RDLCK, g4.lock_type);
+    try testing.expectEqual(@as(u64, 1), g4.start);
+    try testing.expectEqual(@as(u64, 10), g4.end);
+    const g5 = lm.getLock(io, 42, .{ .owner = p2, .pid = 200, .lock_type = F_WRLCK, .start = 11, .end = std.math.maxInt(u64) });
+    try testing.expectEqual(F_WRLCK, g5.lock_type);
+    try testing.expectEqual(@as(u64, 11), g5.start);
+    try testing.expectEqual(@as(u64, 14), g5.end);
+}
+
+test "LockManager fcntl34 regression: early FUSE_INTERRUPT before setLockWait is never lost, and 32-thread OFD contention never deadlocks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var lm = LockManager.init(gpa);
+    defer lm.deinit();
+
+    const o1: LockOwner = .{ .member_id = 1, .owner_id = 1 };
+    const o2: LockOwner = .{ .member_id = 1, .owner_id = 2 };
+
+    // 1. Early FUSE_INTERRUPT(unique=999111) arrives BEFORE async setLockWait thread enters!
+    try lm.setLock(io, 100, .{ .owner = o1, .pid = 0, .lock_type = F_WRLCK, .start = 0, .end = 0 });
+    _ = lm.cancelWaiter(io, 999111);
+
+    const EarlyCtx = struct {
+        lm: *LockManager,
+        res: ?errors.Error = null,
+        fn run(c: *@This()) void {
+            c.lm.setLockWait(testing.io, 100, .{
+                .owner = .{ .member_id = 1, .owner_id = 2 },
+                .pid = 0,
+                .lock_type = F_WRLCK,
+                .start = 0,
+                .end = 0,
+            }, 999111) catch |e| {
+                c.res = e;
+            };
+        }
+    };
+    var ectx: EarlyCtx = .{ .lm = &lm };
+    const eth = try std.Thread.spawn(.{}, EarlyCtx.run, .{&ectx});
+    // Wait briefly, then release o1 so if the bug is present the test fails RED instead of hanging forever.
+    io.sleep(Io.Duration.fromMilliseconds(25), .awake) catch {};
+    lm.unlockOwner(io, 100, .posix, o1);
+    eth.join();
+    lm.unlockOwner(io, 100, .posix, o2);
+    try testing.expectEqual(@as(?errors.Error, error.Interrupted), ectx.res);
+
+    // 2. 32-thread OFD F_WRLCK/F_UNLCK contention (mirrors LTP fcntl34 / fcntl34_64):
+    //    must enforce strict mutual exclusion with zero spurious EDEADLK and zero hang!
+    const NTHREADS = 32;
+    const ITERS = 40;
+    const StressShared = struct {
+        lm: *LockManager,
+        active_holders: std.atomic.Value(u32) = .init(0),
+        overlap_violations: std.atomic.Value(u32) = .init(0),
+        completed: std.atomic.Value(u32) = .init(0),
+        first_err: std.atomic.Value(u32) = .init(0),
+    };
+    const StressWorker = struct {
+        shared: *StressShared,
+        tid: u32,
+        fn run(w: *@This()) void {
+            const owner: LockOwner = .{ .member_id = 1, .owner_id = 1000 + w.tid };
+            for (0..ITERS) |i| {
+                const uniq: u64 = (@as(u64, w.tid) << 32) | (i + 1);
+                w.shared.lm.setLockWait(testing.io, 200, .{
+                    .owner = owner,
+                    .pid = 0,
+                    .lock_type = F_WRLCK,
+                    .start = 0,
+                    .end = 0,
+                }, uniq) catch {
+                    _ = w.shared.first_err.fetchAdd(1, .acq_rel);
+                    return;
+                };
+                const prev = w.shared.active_holders.fetchAdd(1, .acq_rel);
+                if (prev != 0) _ = w.shared.overlap_violations.fetchAdd(1, .acq_rel);
+                _ = w.shared.active_holders.fetchSub(1, .acq_rel);
+                w.shared.lm.setLock(testing.io, 200, .{
+                    .owner = owner,
+                    .pid = 0,
+                    .lock_type = F_UNLCK,
+                    .start = 0,
+                    .end = 0,
+                }) catch {
+                    _ = w.shared.first_err.fetchAdd(1, .acq_rel);
+                    return;
+                };
+                _ = w.shared.completed.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+    var shared: StressShared = .{ .lm = &lm };
+    var workers: [NTHREADS]StressWorker = undefined;
+    var threads: [NTHREADS]std.Thread = undefined;
+    for (0..NTHREADS) |t| {
+        workers[t] = .{ .shared = &shared, .tid = @intCast(t + 1) };
+        threads[t] = try std.Thread.spawn(.{}, StressWorker.run, .{&workers[t]});
+    }
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), shared.first_err.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), shared.overlap_violations.load(.acquire));
+    try testing.expectEqual(@as(u32, NTHREADS * ITERS), shared.completed.load(.acquire));
+    try testing.expect(!lm.hasAnyLocks());
 }
 
 fn lockJournalFuzz(_: void, smith: *std.testing.Smith) !void {

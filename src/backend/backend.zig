@@ -10,6 +10,7 @@
 //! wrapped inside an Ed25519 `rbac.SignedControlEnvelope(PERM_BACKEND_ADMIN)`.
 
 const std = @import("std");
+const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const checksum = @import("../core/checksum.zig");
@@ -96,16 +97,40 @@ pub const BackendCaps = struct {
     supports_punch_hole: bool,
     supports_local_inotify: bool,
     is_remote: bool,
+    /// True when the backing filesystem natively enforces POSIX uid/gid/mode
+    /// (local disk, NFS, SMB). False for object/S3 stores where POSIX metadata
+    /// is persisted in object metadata headers (`x-amz-meta-dgfs-*`) and untagged
+    /// objects default fail-closed to `root:root` (`0600` files / `0700` dirs).
+    has_native_posix_perms: bool = true,
+};
+
+pub const PosixMeta = struct {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+};
+
+/// Filesystem capacity normalized to 4096-byte blocks (`statfs(2)` / `FUSE_STATFS`).
+pub const NativeStatfs = struct {
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32 = .{ 0, 0 },
 };
 
 pub const NativeStat = struct {
     size: u64 = 0,
     mtime_ns: i64 = 0,
     ctime_ns: i64 = 0,
-    mode: u32 = 0o100644,
+    mode: u32 = 0o100600,
     uid: u32 = 0,
     gid: u32 = 0,
     is_dir: bool = false,
+    /// True when `mode`/`uid`/`gid` came from explicit backing POSIX attributes or
+    /// stored S3 `x-amz-meta-*` headers (false only when synthesized from default).
+    has_explicit_meta: bool = false,
     /// Native version tag (S3 ETag or formatted `(ino, mtime_ns, size)`).
     etag_buf: [64]u8 = @splat(0),
     etag_len: u8 = 0,
@@ -149,10 +174,20 @@ pub const Backend = struct {
         unlinkNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
         rmdirNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
         renameNative: *const fn (ptr: *anyopaque, io: Io, old_rel: []const u8, new_rel: []const u8) errors.Error!void,
+        /// Optional atomic RENAME_EXCHANGE on backends that support it (falls back to 3-way tmp rename).
+        exchangeNative: ?*const fn (ptr: *anyopaque, io: Io, a_rel: []const u8, b_rel: []const u8) errors.Error!void = null,
         truncateNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, size: u64) errors.Error!void,
         fsyncNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8) errors.Error!void,
         punchHoleNative: *const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, offset: u64, len: u64) errors.Error!void,
+        /// Optional native `fallocate(2)` (preallocation / ZERO_RANGE / PUNCH_HOLE with real ENOSPC enforcement).
+        fallocateNative: ?*const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, mode: u32, offset: u64, len: u64) errors.Error!void = null,
         listDir: *const fn (ptr: *anyopaque, io: Io, gpa: Allocator, rel_dir: []const u8) errors.Error!ListDirResult,
+        /// Optional direct native fd open for lock-free pread/pwrite fast paths (MountedBackend).
+        openNativeFd: ?*const fn (ptr: *anyopaque, rel_path: []const u8, writable: bool) errors.Error!linux.fd_t = null,
+        /// Optional POSIX metadata sync (`fchmodat`/`fchownat` on mounted FS, `CopyObject` metadata replace on S3).
+        setMetaNative: ?*const fn (ptr: *anyopaque, io: Io, rel_path: []const u8, meta: PosixMeta) errors.Error!void = null,
+        /// Optional backing filesystem capacity probe (`fstatfs(2)` on MountedBackend).
+        statfsNative: ?*const fn (ptr: *anyopaque, io: Io) errors.Error!NativeStatfs = null,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
@@ -183,6 +218,19 @@ pub const Backend = struct {
     pub fn renameNative(self: Backend, io: Io, old_rel: []const u8, new_rel: []const u8) errors.Error!void {
         return self.vtable.renameNative(self.ptr, io, old_rel, new_rel);
     }
+    pub fn exchangeNative(self: Backend, io: Io, a_rel: []const u8, b_rel: []const u8) errors.Error!void {
+        if (self.vtable.exchangeNative) |f| return f(self.ptr, io, a_rel, b_rel);
+        // Generic 3-way tmp swap fallback (S3 or filesystems without RENAME_EXCHANGE).
+        var tmp_buf: [64]u8 = undefined;
+        const h = checksum.hash64(a_rel) ^ checksum.hash64(b_rel);
+        const tmp_rel = std.fmt.bufPrint(&tmp_buf, ".dgfs-obj-xchg-{x:0>16}", .{h}) catch return error.InvalidArgument;
+        try self.renameNative(io, a_rel, tmp_rel);
+        self.renameNative(io, b_rel, a_rel) catch |e| {
+            self.renameNative(io, tmp_rel, a_rel) catch {};
+            return e;
+        };
+        try self.renameNative(io, tmp_rel, b_rel);
+    }
     pub fn truncateNative(self: Backend, io: Io, rel_path: []const u8, size: u64) errors.Error!void {
         return self.vtable.truncateNative(self.ptr, io, rel_path, size);
     }
@@ -192,8 +240,23 @@ pub const Backend = struct {
     pub fn punchHoleNative(self: Backend, io: Io, rel_path: []const u8, offset: u64, len: u64) errors.Error!void {
         return self.vtable.punchHoleNative(self.ptr, io, rel_path, offset, len);
     }
+    pub fn fallocateNative(self: Backend, io: Io, rel_path: []const u8, mode: u32, offset: u64, len: u64) errors.Error!void {
+        if (self.vtable.fallocateNative) |f| return f(self.ptr, io, rel_path, mode, offset, len);
+        return error.NotSupported;
+    }
     pub fn listDir(self: Backend, io: Io, gpa: Allocator, rel_dir: []const u8) errors.Error!ListDirResult {
         return self.vtable.listDir(self.ptr, io, gpa, rel_dir);
+    }
+    pub fn openNativeFd(self: Backend, rel_path: []const u8, writable: bool) errors.Error!?linux.fd_t {
+        if (self.vtable.openNativeFd) |f| return try f(self.ptr, rel_path, writable);
+        return null;
+    }
+    pub fn setMetaNative(self: Backend, io: Io, rel_path: []const u8, meta: PosixMeta) errors.Error!void {
+        if (self.vtable.setMetaNative) |f| return f(self.ptr, io, rel_path, meta);
+    }
+    pub fn statfsNative(self: Backend, io: Io) errors.Error!?NativeStatfs {
+        if (self.vtable.statfsNative) |f| return try f(self.ptr, io);
+        return null;
     }
     pub fn deinit(self: Backend) void {
         self.vtable.deinit(self.ptr);

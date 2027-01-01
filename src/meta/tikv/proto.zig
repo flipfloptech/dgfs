@@ -713,6 +713,8 @@ pub const RegionErrorKind = enum(u8) {
     server_is_busy,
     stale_command,
     store_not_match,
+    raft_entry_too_large,
+    disk_full,
     other,
 };
 
@@ -749,6 +751,8 @@ pub const RegionError = struct {
             },
             .stale_command => try w.writeMessageField(7, ""),
             .store_not_match => try w.writeMessageField(8, ""),
+            .raft_entry_too_large => try w.writeMessageField(9, ""),
+            .disk_full => try w.writeMessageField(15, ""),
             .other => {},
         }
         return w.toOwnedSlice();
@@ -807,9 +811,21 @@ pub const RegionError = struct {
                     _ = try r.readBytes();
                     out.kind = .store_not_match;
                 },
-                else => try r.skipField(tag.wt, 1),
+                9 => {
+                    _ = try r.readBytes();
+                    out.kind = .raft_entry_too_large;
+                },
+                15 => {
+                    _ = try r.readBytes();
+                    out.kind = .disk_full;
+                },
+                else => {
+                    try r.skipField(tag.wt, 1);
+                    if (out.kind == .none) out.kind = .other;
+                },
             }
         }
+        if (out.kind == .none and out.message.len > 0) out.kind = .other;
         return out;
     }
 };
@@ -1093,6 +1109,98 @@ pub const GetResponse = struct {
                 2 => out.key_error = try KeyError.decode(try r.readBytes()),
                 3 => out.value = try r.readBytes(),
                 4 => out.not_found = (try r.readVarint()) != 0,
+                else => try r.skipField(tag.wt, 1),
+            }
+        }
+        return out;
+    }
+};
+
+pub const BatchGetRequest = struct {
+    context: Context = .{},
+    keys: []const []const u8 = &.{},
+    version: u64 = 0,
+
+    pub fn encode(self: BatchGetRequest, gpa: Allocator) Allocator.Error![]u8 {
+        var w = Writer.init(gpa);
+        errdefer w.deinit();
+        const cb = try self.context.encode(gpa);
+        defer gpa.free(cb);
+        if (cb.len > 0) try w.writeMessageField(1, cb);
+        for (self.keys) |k| {
+            try w.writeBytesField(2, k);
+        }
+        try w.writeUint64Field(3, self.version);
+        return w.toOwnedSlice();
+    }
+};
+
+pub const DecodedBatchGetRequest = struct {
+    context: Context = .{},
+    keys: std.ArrayList([]const u8) = .empty,
+    version: u64 = 0,
+
+    pub fn deinit(self: *DecodedBatchGetRequest, gpa: Allocator) void {
+        self.keys.deinit(gpa);
+    }
+
+    pub fn decode(gpa: Allocator, data: []const u8) ProtoError!DecodedBatchGetRequest {
+        var r = Reader.init(data);
+        var out: DecodedBatchGetRequest = .{};
+        errdefer out.deinit(gpa);
+        while (!r.eof()) {
+            const tag = try r.readTag();
+            switch (tag.field) {
+                1 => out.context = try Context.decode(try r.readBytes()),
+                2 => try out.keys.append(gpa, try r.readBytes()),
+                3 => out.version = try r.readVarint(),
+                else => try r.skipField(tag.wt, 1),
+            }
+        }
+        return out;
+    }
+};
+
+pub const BatchGetResponse = struct {
+    region_error: ?RegionError = null,
+    pairs: std.ArrayList(KvPairMsg) = .empty,
+    key_error: ?KeyError = null,
+
+    pub fn deinit(self: *BatchGetResponse, gpa: Allocator) void {
+        self.pairs.deinit(gpa);
+    }
+
+    pub fn encode(self: *const BatchGetResponse, gpa: Allocator) Allocator.Error![]u8 {
+        var w = Writer.init(gpa);
+        errdefer w.deinit();
+        if (self.region_error) |re| {
+            const rb = try re.encode(gpa);
+            defer gpa.free(rb);
+            try w.writeMessageField(1, rb);
+        }
+        for (self.pairs.items) |p| {
+            const pb = try p.encode(gpa);
+            defer gpa.free(pb);
+            try w.writeMessageField(2, pb);
+        }
+        if (self.key_error) |ke| {
+            const kb = try ke.encode(gpa);
+            defer gpa.free(kb);
+            try w.writeMessageField(3, kb);
+        }
+        return w.toOwnedSlice();
+    }
+
+    pub fn decode(gpa: Allocator, data: []const u8) ProtoError!BatchGetResponse {
+        var r = Reader.init(data);
+        var out: BatchGetResponse = .{};
+        errdefer out.deinit(gpa);
+        while (!r.eof()) {
+            const tag = try r.readTag();
+            switch (tag.field) {
+                1 => out.region_error = try RegionError.decode(try r.readBytes()),
+                2 => try out.pairs.append(gpa, try KvPairMsg.decode(try r.readBytes())),
+                3 => out.key_error = try KeyError.decode(try r.readBytes()),
                 else => try r.skipField(tag.wt, 1),
             }
         }
@@ -1640,6 +1748,7 @@ pub const CheckTxnStatusRequest = struct {
     caller_start_ts: u64 = 0,
     current_ts: u64 = 0,
     rollback_if_not_exist: bool = true,
+    force_sync_commit: bool = false,
 
     pub fn encode(self: CheckTxnStatusRequest, gpa: Allocator) Allocator.Error![]u8 {
         var w = Writer.init(gpa);
@@ -1652,6 +1761,7 @@ pub const CheckTxnStatusRequest = struct {
         try w.writeUint64Field(4, self.caller_start_ts);
         try w.writeUint64Field(5, self.current_ts);
         try w.writeBoolField(6, self.rollback_if_not_exist);
+        if (self.force_sync_commit) try w.writeBoolField(7, true);
         return w.toOwnedSlice();
     }
 
@@ -1667,6 +1777,7 @@ pub const CheckTxnStatusRequest = struct {
                 4 => out.caller_start_ts = try r.readVarint(),
                 5 => out.current_ts = try r.readVarint(),
                 6 => out.rollback_if_not_exist = (try r.readVarint()) != 0,
+                7 => out.force_sync_commit = (try r.readVarint()) != 0,
                 else => try r.skipField(tag.wt, 1),
             }
         }
@@ -1676,9 +1787,10 @@ pub const CheckTxnStatusRequest = struct {
 
 pub const CheckTxnStatusResponse = struct {
     region_error: ?RegionError = null,
+    key_error: ?KeyError = null,
     lock_ttl: u64 = 0,
     commit_version: u64 = 0,
-    key_error: ?KeyError = null,
+    action: u64 = 0,
 
     pub fn encode(self: CheckTxnStatusResponse, gpa: Allocator) Allocator.Error![]u8 {
         var w = Writer.init(gpa);
@@ -1688,13 +1800,14 @@ pub const CheckTxnStatusResponse = struct {
             defer gpa.free(rb);
             try w.writeMessageField(1, rb);
         }
-        try w.writeUint64Field(2, self.lock_ttl);
-        try w.writeUint64Field(3, self.commit_version);
         if (self.key_error) |ke| {
             const kb = try ke.encode(gpa);
             defer gpa.free(kb);
-            try w.writeMessageField(4, kb);
+            try w.writeMessageField(2, kb);
         }
+        try w.writeUint64Field(3, self.lock_ttl);
+        try w.writeUint64Field(4, self.commit_version);
+        if (self.action != 0) try w.writeUint64Field(5, self.action);
         return w.toOwnedSlice();
     }
 
@@ -1705,9 +1818,10 @@ pub const CheckTxnStatusResponse = struct {
             const tag = try r.readTag();
             switch (tag.field) {
                 1 => out.region_error = try RegionError.decode(try r.readBytes()),
-                2 => out.lock_ttl = try r.readVarint(),
-                3 => out.commit_version = try r.readVarint(),
-                4 => out.key_error = try KeyError.decode(try r.readBytes()),
+                2 => out.key_error = try KeyError.decode(try r.readBytes()),
+                3 => out.lock_ttl = try r.readVarint(),
+                4 => out.commit_version = try r.readVarint(),
+                5 => out.action = try r.readVarint(),
                 else => try r.skipField(tag.wt, 1),
             }
         }
@@ -1830,6 +1944,25 @@ test "kvproto round-trips Tso, GetRegion, Prewrite (1PC/AsyncCommit), and CheckT
     try testing.expect(dec_pw.use_async_commit);
     try testing.expect(dec_pw.try_one_pc);
     try testing.expectEqual(@as(usize, 1), dec_pw.secondaries.items.len);
+
+    // Fail-closed RegionError decoding: raft_entry_too_large (field 9), disk_full (field 15),
+    // and unknown future error sub-messages MUST never decode as `.none`!
+    const rl_bytes = try (RegionError{ .kind = .raft_entry_too_large, .message = "entry is too large" }).encode(gpa);
+    defer gpa.free(rl_bytes);
+    const dec_rl = try RegionError.decode(rl_bytes);
+    try testing.expectEqual(RegionErrorKind.raft_entry_too_large, dec_rl.kind);
+
+    const df_bytes = try (RegionError{ .kind = .disk_full, .message = "tikv disk full" }).encode(gpa);
+    defer gpa.free(df_bytes);
+    const dec_df = try RegionError.decode(df_bytes);
+    try testing.expectEqual(RegionErrorKind.disk_full, dec_df.kind);
+    try testing.expectEqualStrings("tikv disk full", dec_df.message);
+
+    var unk_w = Writer.init(gpa);
+    defer unk_w.deinit();
+    try unk_w.writeMessageField(21, ""); // unknown future errorpb field
+    const dec_unk = try RegionError.decode(unk_w.items());
+    try testing.expectEqual(RegionErrorKind.other, dec_unk.kind);
 }
 
 fn protoDecodersFuzz(_: void, smith: *std.testing.Smith) !void {

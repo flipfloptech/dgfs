@@ -156,6 +156,7 @@ pub const LocalWal = struct {
     mu: Io.Mutex = .init,
     write_pos: u64 = 0,
     next_lsn: u64 = 1,
+    dirty: bool = false,
 
     /// Open (or create) `wal_dir/dgfs-wal.seg` with `O_DIRECT` (falling back
     /// cleanly to buffered+`fdatasync` if the filesystem rejects `O_DIRECT`, e.g. tmpfs).
@@ -236,8 +237,11 @@ pub const LocalWal = struct {
         return got;
     }
 
-    /// Append a `WAL_OP_WRITE` extent frame with 4 KiB `O_DIRECT` alignment + `fdatasync`.
-    pub fn appendWrite(self: *LocalWal, io: Io, ino: u64, file_offset: u64, data: []const u8, mat_gen: u64) errors.Error!WalExtentRef {
+    /// Append a `WAL_OP_WRITE` extent frame with 4 KiB `O_DIRECT` alignment
+    /// WITHOUT issuing an immediate per-frame `fdatasync`. Caller MUST invoke
+    /// `sync(io)` before publishing the returned `WalExtentRef` to TiKV so crash
+    /// durability is preserved while allowing batched open-file writes!
+    pub fn appendWriteNoSync(self: *LocalWal, io: Io, ino: u64, file_offset: u64, data: []const u8, mat_gen: u64) errors.Error!WalExtentRef {
         if (data.len > MAX_FRAME_DATA) return error.ValueTooLarge;
         const disk_len = alignUp(@sizeOf(WalFrameHeaderWire) + data.len, SECTOR_SIZE);
         const buf = try self.allocAligned(disk_len);
@@ -264,14 +268,12 @@ pub const LocalWal = struct {
         if (data.len > 0) @memcpy(buf[@sizeOf(WalFrameHeaderWire)..][0..data.len], data);
 
         try pwriteAll(self.fd, buf, frame_off);
-        const frc = linux.fdatasync(self.fd);
-        if (linux.errno(frc) != .SUCCESS) return errors.fromErrno(linux.errno(frc));
 
         self.next_lsn += 1;
         self.write_pos += disk_len;
+        self.dirty = true;
         stats.wal_appends.inc();
         stats.wal_bytes_written.add(data.len);
-        stats.wal_fsyncs.inc();
 
         return .{
             .wal_node_id = self.node_id,
@@ -280,6 +282,24 @@ pub const LocalWal = struct {
             .wal_data_offset = frame_off + @sizeOf(WalFrameHeaderWire),
             .len = data.len,
         };
+    }
+
+    /// Flush all un-synced WAL frames durably to NVMe (`fdatasync`).
+    pub fn sync(self: *LocalWal, io: Io) errors.Error!void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!self.dirty) return;
+        const frc = linux.fdatasync(self.fd);
+        if (linux.errno(frc) != .SUCCESS) return errors.fromErrno(linux.errno(frc));
+        self.dirty = false;
+        stats.wal_fsyncs.inc();
+    }
+
+    /// Append a `WAL_OP_WRITE` extent frame with 4 KiB `O_DIRECT` alignment + `fdatasync`.
+    pub fn appendWrite(self: *LocalWal, io: Io, ino: u64, file_offset: u64, data: []const u8, mat_gen: u64) errors.Error!WalExtentRef {
+        const ref = try self.appendWriteNoSync(io, ino, file_offset, data, mat_gen);
+        try self.sync(io);
+        return ref;
     }
 
     /// Append a metadata-only WAL control record (`punch_hole` or `truncate`).

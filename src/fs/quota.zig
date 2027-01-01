@@ -238,12 +238,20 @@ pub const QuotaManager = struct {
             .{ .active = projid > 0, .qt = .project, .id = projid },
         };
 
+        var qkeys_buf: [3]keyspace.QuotaKeyBuf = undefined;
+        var qkeys: [3][]const u8 = undefined;
+        var qcount: usize = 0;
         for (targets) |t| {
             if (!t.active) continue;
-            const qk = keyspace.quotaKey(self.ns_id, @backingInt(t.qt), t.id);
-            const raw = (try tx.get(self.gpa, &qk)) orelse continue;
-            defer self.gpa.free(raw);
+            qkeys_buf[qcount] = keyspace.quotaKey(self.ns_id, @backingInt(t.qt), t.id);
+            qkeys[qcount] = &qkeys_buf[qcount];
+            qcount += 1;
+        }
+        var bg = try tx.batchGet(self.gpa, qkeys[0..qcount]);
+        defer bg.deinit(self.gpa);
 
+        for (0..qcount) |idx| {
+            const raw = bg.values[idx] orelse continue;
             var rec = try QuotaRecord.decode(raw);
             if ((rec.flags & QUOTA_FLAG_ENABLED) == 0) continue;
 
@@ -264,8 +272,50 @@ pub const QuotaManager = struct {
             rec.inodes_used = next_inodes;
             var qbuf: [QuotaRecord.wire_len]u8 = undefined;
             rec.encode(&qbuf);
-            try tx.put(&qk, &qbuf);
+            try tx.put(qkeys[idx], &qbuf);
         }
+    }
+
+    /// Apply quota check + charge from preloaded raw values (0 extra RTTs in `createInner`!),
+    /// returning `true` iff any target quota is enabled.
+    pub fn checkAndChargePreloadedInTx(
+        _: *const QuotaManager,
+        tx: *store_mod.Tx,
+        keys: []const []const u8,
+        raw_vals: []const ?[]u8,
+        caller_uid: u32,
+        delta_bytes: i64,
+        delta_inodes: i64,
+    ) errors.Error!bool {
+        if (delta_bytes == 0 and delta_inodes == 0) return false;
+        stats.quota_checks.inc();
+        var any_enabled = false;
+        for (keys, 0..) |qk, idx| {
+            const raw = raw_vals[idx] orelse continue;
+            var rec = try QuotaRecord.decode(raw);
+            if ((rec.flags & QUOTA_FLAG_ENABLED) == 0) continue;
+            any_enabled = true;
+
+            const next_bytes = applyDelta(rec.bytes_used, delta_bytes);
+            const next_inodes = applyDelta(rec.inodes_used, delta_inodes);
+
+            if (caller_uid != 0) {
+                if (delta_bytes > 0 and rec.bytes_hard > 0 and next_bytes > rec.bytes_hard) {
+                    stats.quota_denials.inc();
+                    return error.QuotaExceeded;
+                }
+                if (delta_inodes > 0 and rec.inodes_hard > 0 and next_inodes > rec.inodes_hard) {
+                    stats.quota_denials.inc();
+                    return error.QuotaExceeded;
+                }
+            }
+            rec.bytes_used = next_bytes;
+            rec.inodes_used = next_inodes;
+            var qbuf: [QuotaRecord.wire_len]u8 = undefined;
+            rec.encode(&qbuf);
+            try tx.put(qk, &qbuf);
+        }
+        return any_enabled;
     }
 
     pub const UsageTotals = struct { bytes: u64 = 0, inodes: u64 = 0 };
@@ -283,18 +333,33 @@ pub const QuotaManager = struct {
 
         var tx = try self.store.begin(io, .{});
         defer tx.deinit();
-        var scan = try tx.scan(gpa, &pfx, end, 65536);
-        defer scan.deinit(gpa);
 
-        for (scan.items.items) |kv| {
-            // Inode keys have length 16 and byte 7 == SlotKind.inode (0x01).
-            if (kv.key.len != @sizeOf(keyspace.InodeKeyBuf) or kv.key[7] != @backingInt(keyspace.SlotKind.inode)) continue;
-            const rec = keyspace.InodeRecord.decode(kv.value) catch continue;
-            if (rec.nlink == 0) continue;
+        const PAGE: u32 = 4096;
+        var cursor = gpa.dupe(u8, &pfx) catch return error.OutOfMemory;
+        defer gpa.free(cursor);
 
-            try addUsage(&totals, gpa, .user, rec.uid, rec.size);
-            try addUsage(&totals, gpa, .group, rec.gid, rec.size);
-            if (rec.projid > 0) try addUsage(&totals, gpa, .project, rec.projid, rec.size);
+        while (true) {
+            var scan = try tx.scan(gpa, cursor, end, PAGE);
+            defer scan.deinit(gpa);
+            if (scan.items.items.len == 0) break;
+
+            for (scan.items.items) |kv| {
+                // Inode keys have length 16 and byte 7 == SlotKind.inode (0x01).
+                if (kv.key.len != @sizeOf(keyspace.InodeKeyBuf) or kv.key[7] != @backingInt(keyspace.SlotKind.inode)) continue;
+                const rec = keyspace.InodeRecord.decode(kv.value) catch continue;
+                if (rec.nlink == 0) continue;
+
+                try addUsage(&totals, gpa, .user, rec.uid, rec.size);
+                try addUsage(&totals, gpa, .group, rec.gid, rec.size);
+                if (rec.projid > 0) try addUsage(&totals, gpa, .project, rec.projid, rec.size);
+            }
+            if (scan.items.items.len < PAGE) break;
+            const last_key = scan.items.items[scan.items.items.len - 1].key;
+            const next_cursor = gpa.alloc(u8, last_key.len + 1) catch return error.OutOfMemory;
+            @memcpy(next_cursor[0..last_key.len], last_key);
+            next_cursor[last_key.len] = 0x00;
+            gpa.free(cursor);
+            cursor = next_cursor;
         }
         return totals;
     }

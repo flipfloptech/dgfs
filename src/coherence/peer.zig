@@ -756,6 +756,10 @@ pub const CoherenceNode = struct {
     }
 
     pub fn setLockWait(self: *CoherenceNode, io: Io, ino: u64, req: locks.LockReq, unique_id: u64) errors.Error!void {
+        if (self.locks.consumeEarlyCancel(io, unique_id)) {
+            locks.stats.lock_setlkw_interrupts.inc();
+            return error.Interrupted;
+        }
         var r = req;
         r.owner.member_id = self.member_id;
         if (r.lock_type != locks.F_UNLCK) _ = self.local_locks_requested.fetchAdd(1, .acq_rel);
@@ -784,7 +788,7 @@ pub const CoherenceNode = struct {
     }
 
     pub fn cancelLockWaiter(self: *CoherenceNode, io: Io, unique_id: u64) bool {
-        if (self.locks.cancelWaiter(io, unique_id)) return true;
+        if (self.locks.cancelLiveWaiter(io, unique_id)) return true;
 
         self.waiter_mu.lockUncancelable(io);
         const remote_holder = self.remote_waiters.get(unique_id);
@@ -794,6 +798,10 @@ pub const CoherenceNode = struct {
             const cw: LockCancelWire = .{ .unique_id_le = intToLe(u64, unique_id) };
             const reply = self.callPeer(io, holder, .lock_cancel, &std.mem.toBytes(cw), true) catch return false;
             defer reply.deinit(self.gpa);
+            return true;
+        }
+        if (unique_id != 0) {
+            self.locks.recordEarlyCancel(io, unique_id);
             return true;
         }
         return false;

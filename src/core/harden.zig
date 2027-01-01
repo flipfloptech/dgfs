@@ -18,6 +18,8 @@ pub const HardenReport = struct {
 
 const PR_GET_DUMPABLE: usize = 3;
 const PR_SET_DUMPABLE: usize = 4;
+const PR_SET_IO_FLUSHER: usize = 57;
+const PR_GET_IO_FLUSHER: usize = 58;
 
 /// Harden the running daemon process against core-dump and ptrace key leaks.
 /// Non-fatal in unit tests / restricted containers; returns exact status flags.
@@ -54,6 +56,23 @@ pub fn setTcpNoDelay(fd: linux.fd_t) void {
     _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(i32));
 }
 
+/// Mark the calling FUSE / I/O worker thread as `PR_SET_IO_FLUSHER` (`PF_MEMALLOC_NOIO |
+/// PF_LOCAL_THROTTLE`, Linux >= 5.6) so buffered backing writes NEVER deadlock inside
+/// `balance_dirty_pages()` or direct memory reclaim waiting on our own FUSE writeback!
+/// Returns `true` if enabled (requires `CAP_SYS_RESOURCE`, gracefully no-ops on `EPERM`).
+pub fn setIoFlusher() bool {
+    if (builtin.os.tag != .linux) return false;
+    const rc = linux.syscall5(.prctl, PR_SET_IO_FLUSHER, 1, 0, 0, 0);
+    return linux.errno(rc) == .SUCCESS;
+}
+
+pub fn getIoFlusher() ?usize {
+    if (builtin.os.tag != .linux) return null;
+    const rc = linux.syscall5(.prctl, PR_GET_IO_FLUSHER, 0, 0, 0, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return rc;
+}
+
 const testing = std.testing;
 
 test "harden: PR_SET_DUMPABLE=0 disables dumpable cleanly (and restores for test runner)" {
@@ -64,4 +83,13 @@ test "harden: PR_SET_DUMPABLE=0 disables dumpable cleanly (and restores for test
     const rc = linux.syscall5(.prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     try testing.expectEqual(@as(?usize, 0), getDumpable());
+}
+
+test "harden mkdir09 regression: PR_SET_IO_FLUSHER toggles cleanly under CAP_SYS_RESOURCE or degrades safely on EPERM" {
+    if (builtin.os.tag != .linux) return;
+    const prev = getIoFlusher() orelse return;
+    defer _ = linux.syscall5(.prctl, PR_SET_IO_FLUSHER, prev, 0, 0, 0);
+    if (setIoFlusher()) {
+        try testing.expectEqual(@as(?usize, 1), getIoFlusher());
+    }
 }

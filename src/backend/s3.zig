@@ -245,11 +245,22 @@ pub fn sigV4AuthHeader(
 }
 
 pub fn uriEncodeQueryValue(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    return uriEncode(gpa, raw, false);
+}
+
+/// AWS SigV4 URI path encoder: encodes every byte except unreserved RFC 3986
+/// characters (`A-Z a-z 0-9 - _ . ~`) and `'/'` (preserving path hierarchy).
+pub fn uriEncodePath(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    return uriEncode(gpa, raw, true);
+}
+
+fn uriEncode(gpa: Allocator, raw: []const u8, keep_slash: bool) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const hex = "0123456789ABCDEF";
     for (raw) |c| {
-        const unreserved = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~';
+        const unreserved = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '_' or c == '.' or c == '~' or (keep_slash and c == '/');
         if (unreserved) {
             try out.append(gpa, c);
         } else {
@@ -306,6 +317,7 @@ pub const HttpResponse = struct {
     status: u16,
     content_length: ?usize = null,
     etag: []u8,
+    posix_meta: ?backend_mod.PosixMeta = null,
     body: []u8,
 
     pub fn deinit(self: HttpResponse, gpa: Allocator) void {
@@ -319,7 +331,21 @@ pub const ParsedHead = struct {
     content_length: ?usize = null,
     chunked: bool = false,
     etag: []const u8 = "",
+    posix_meta: ?backend_mod.PosixMeta = null,
 };
+
+fn parseOctalMode(v: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, v, " \t\"");
+    if (trimmed.len == 0 or trimmed.len > 12) return null;
+    const raw = std.fmt.parseInt(u32, trimmed, 8) catch return null;
+    return raw & 0o7777;
+}
+
+fn parseDecimalU32(v: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, v, " \t\"");
+    if (trimmed.len == 0 or trimmed.len > 12) return null;
+    return std.fmt.parseInt(u32, trimmed, 10) catch null;
+}
 
 pub fn parseHttpHead(head: []const u8) errors.Error!ParsedHead {
     const first_crlf = std.mem.indexOf(u8, head, "\r\n") orelse return error.WireMalformed;
@@ -331,6 +357,13 @@ pub fn parseHttpHead(head: []const u8) errors.Error!ParsedHead {
     const status = std.fmt.parseInt(u16, after_sp1[0..3], 10) catch return error.WireMalformed;
 
     var out: ParsedHead = .{ .status = status };
+    var dgfs_mode: ?u32 = null;
+    var dgfs_uid: ?u32 = null;
+    var dgfs_gid: ?u32 = null;
+    var fallback_mode: ?u32 = null;
+    var fallback_uid: ?u32 = null;
+    var fallback_gid: ?u32 = null;
+
     var it = std.mem.splitSequence(u8, head[first_crlf + 2 ..], "\r\n");
     while (it.next()) |line| {
         if (line.len == 0) continue;
@@ -343,7 +376,30 @@ pub fn parseHttpHead(head: []const u8) errors.Error!ParsedHead {
             if (containsIgnoreCase(v, "chunked")) out.chunked = true;
         } else if (std.ascii.eqlIgnoreCase(k, "etag")) {
             out.etag = v;
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-dgfs-mode")) {
+            dgfs_mode = parseOctalMode(v);
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-dgfs-uid")) {
+            dgfs_uid = parseDecimalU32(v);
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-dgfs-gid")) {
+            dgfs_gid = parseDecimalU32(v);
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-mode")) {
+            fallback_mode = parseOctalMode(v);
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-uid")) {
+            fallback_uid = parseDecimalU32(v);
+        } else if (std.ascii.eqlIgnoreCase(k, "x-amz-meta-gid")) {
+            fallback_gid = parseDecimalU32(v);
         }
+    }
+
+    const mode_opt = dgfs_mode orelse fallback_mode;
+    const uid_opt = dgfs_uid orelse fallback_uid;
+    const gid_opt = dgfs_gid orelse fallback_gid;
+    if (mode_opt != null or uid_opt != null or gid_opt != null) {
+        out.posix_meta = .{
+            .mode = mode_opt orelse 0o600,
+            .uid = uid_opt orelse 0,
+            .gid = gid_opt orelse 0,
+        };
     }
     return out;
 }
@@ -473,6 +529,7 @@ pub const S3Backend = struct {
         .fsyncNative = fsyncNative,
         .punchHoleNative = punchHoleNative,
         .listDir = listDir,
+        .setMetaNative = setMetaNative,
         .deinit = deinitErased,
     };
 
@@ -497,6 +554,7 @@ pub const S3Backend = struct {
             .supports_punch_hole = false,
             .supports_local_inotify = false,
             .is_remote = true,
+            .has_native_posix_perms = false,
         };
     }
 
@@ -609,6 +667,7 @@ pub const S3Backend = struct {
             .status = head.status,
             .content_length = head.content_length,
             .etag = etag_dup,
+            .posix_meta = head.posix_meta,
             .body = decoded_body,
         };
     }
@@ -617,11 +676,36 @@ pub const S3Backend = struct {
     // S3 Multipart Upload & Server-Side `UploadPartCopy` API (charter §7.3)
     // -----------------------------------------------------------------------
 
+    const PosixMetaHdrBufs = struct {
+        mode_buf: [16]u8 = undefined,
+        uid_buf: [16]u8 = undefined,
+        gid_buf: [16]u8 = undefined,
+        kvs: [3]HeaderKV = undefined,
+
+        fn format(self: *@This(), meta: backend_mod.PosixMeta) []const HeaderKV {
+            const m = std.fmt.bufPrint(&self.mode_buf, "{o:0>4}", .{meta.mode & 0o7777}) catch unreachable;
+            const u = std.fmt.bufPrint(&self.uid_buf, "{d}", .{meta.uid}) catch unreachable;
+            const g = std.fmt.bufPrint(&self.gid_buf, "{d}", .{meta.gid}) catch unreachable;
+            self.kvs = .{
+                .{ .name = "x-amz-meta-dgfs-gid", .value = g },
+                .{ .name = "x-amz-meta-dgfs-mode", .value = m },
+                .{ .name = "x-amz-meta-dgfs-uid", .value = u },
+            };
+            return &self.kvs;
+        }
+    };
+
     /// `POST /<bucket>/<key>?uploads=` -> returns owned `upload_id`.
     pub fn createMultipartUpload(self: *S3Backend, io: Io, rel_path: []const u8) errors.Error![]u8 {
+        return self.createMultipartUploadWithMeta(io, rel_path, null);
+    }
+
+    pub fn createMultipartUploadWithMeta(self: *S3Backend, io: Io, rel_path: []const u8, meta: ?backend_mod.PosixMeta) errors.Error![]u8 {
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
-        const resp = try self.doRequest(io, "POST", uri, "uploads=", &.{}, "");
+        var mbufs: PosixMetaHdrBufs = .{};
+        const hdrs: []const HeaderKV = if (meta) |m| mbufs.format(m) else &.{};
+        const resp = try self.doRequest(io, "POST", uri, "uploads=", hdrs, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
         const uid = try parseUploadIdXml(resp.body);
@@ -718,17 +802,48 @@ pub const S3Backend = struct {
 
     /// Direct full-object PUT returning owned new `ETag`.
     pub fn putObject(self: *S3Backend, io: Io, rel_path: []const u8, body: []const u8) errors.Error![]u8 {
+        return self.putObjectWithMeta(io, rel_path, body, null);
+    }
+
+    pub fn putObjectWithMeta(self: *S3Backend, io: Io, rel_path: []const u8, body: []const u8, meta: ?backend_mod.PosixMeta) errors.Error![]u8 {
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
-        const resp = try self.doRequest(io, "PUT", uri, "", &.{}, body);
+        var mbufs: PosixMetaHdrBufs = .{};
+        const hdrs: []const HeaderKV = if (meta) |m| mbufs.format(m) else &.{};
+        const resp = try self.doRequest(io, "PUT", uri, "", hdrs, body);
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
         return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
     }
 
+    /// Server-side self-`CopyObject` with `x-amz-metadata-directive: REPLACE`
+    /// to persist POSIX `(mode, uid, gid)` onto an existing clean S3 object.
+    pub fn copyObjectReplaceMeta(self: *S3Backend, io: Io, rel_path: []const u8, meta: backend_mod.PosixMeta) errors.Error![]u8 {
+        const uri = try self.objectUri(rel_path);
+        defer self.gpa.free(uri);
+        var mbufs: PosixMetaHdrBufs = .{};
+        const meta_kvs = mbufs.format(meta);
+        const hdrs = [_]HeaderKV{
+            .{ .name = "x-amz-copy-source", .value = uri },
+            meta_kvs[0],
+            meta_kvs[1],
+            meta_kvs[2],
+            .{ .name = "x-amz-metadata-directive", .value = "REPLACE" },
+        };
+        const resp = try self.doRequest(io, "PUT", uri, "", &hdrs, "");
+        defer resp.deinit(self.gpa);
+        if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
+        if (parseEtagXml(self.gpa, resp.body)) |etag| return etag else |_| {}
+        return self.gpa.dupe(u8, resp.etag) catch return error.OutOfMemory;
+    }
+
     fn objectUri(self: *const S3Backend, rel_path: []const u8) errors.Error![]u8 {
         const clean = std.mem.trimStart(u8, rel_path, "/");
-        return std.fmt.allocPrint(self.gpa, "/{s}/{s}", .{ self.bucket, clean }) catch return error.OutOfMemory;
+        const enc_bucket = uriEncodeQueryValue(self.gpa, self.bucket) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_bucket);
+        const enc_key = uriEncodePath(self.gpa, clean) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_key);
+        return std.fmt.allocPrint(self.gpa, "/{s}/{s}", .{ enc_bucket, enc_key }) catch return error.OutOfMemory;
     }
 
     fn mapHttpStatus(status: u16) errors.Error {
@@ -798,10 +913,23 @@ pub const S3Backend = struct {
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
 
-        var out: backend_mod.NativeStat = .{
+        // Fail-closed default for untagged S3 objects: root:root (0:0) 0600 so ONLY
+        // root can read/write/chmod/chown until explicitly opened up. Once
+        // `x-amz-meta-dgfs-*` (or `x-amz-meta-*`) exists, always honor it!
+        var out: backend_mod.NativeStat = if (resp.posix_meta) |pm| .{
             .size = resp.content_length orelse 0,
-            .mode = 0o100644,
+            .mode = linux.S.IFREG | (pm.mode & 0o7777),
+            .uid = pm.uid,
+            .gid = pm.gid,
             .is_dir = false,
+            .has_explicit_meta = true,
+        } else .{
+            .size = resp.content_length orelse 0,
+            .mode = linux.S.IFREG | 0o600,
+            .uid = 0,
+            .gid = 0,
+            .is_dir = false,
+            .has_explicit_meta = false,
         };
         const take = @min(resp.etag.len, out.etag_buf.len);
         @memcpy(out.etag_buf[0..take], resp.etag[0..take]);
@@ -809,11 +937,20 @@ pub const S3Backend = struct {
         return out;
     }
 
-    fn createNative(ptr: *anyopaque, io: Io, rel_path: []const u8, _: u32) errors.Error!void {
+    fn setMetaNative(ptr: *anyopaque, io: Io, rel_path: []const u8, meta: backend_mod.PosixMeta) errors.Error!void {
+        if (rel_path.len == 0) return;
+        const self = of(ptr);
+        const etag = try self.copyObjectReplaceMeta(io, rel_path, meta);
+        self.gpa.free(etag);
+    }
+
+    fn createNative(ptr: *anyopaque, io: Io, rel_path: []const u8, mode: u32) errors.Error!void {
         const self = of(ptr);
         const uri = try self.objectUri(rel_path);
         defer self.gpa.free(uri);
-        const resp = try self.doRequest(io, "PUT", uri, "", &.{}, "");
+        var mbufs: PosixMetaHdrBufs = .{};
+        const hdrs = mbufs.format(.{ .mode = mode & 0o7777, .uid = 0, .gid = 0 });
+        const resp = try self.doRequest(io, "PUT", uri, "", hdrs, "");
         defer resp.deinit(self.gpa);
         if (resp.status < 200 or resp.status >= 300) return mapHttpStatus(resp.status);
     }
@@ -890,7 +1027,9 @@ pub const S3Backend = struct {
             std.fmt.allocPrint(self.gpa, "{s}/", .{std.mem.trim(u8, rel_dir, "/")}) catch return error.OutOfMemory;
         defer self.gpa.free(prefix);
 
-        const query = std.fmt.allocPrint(self.gpa, "delimiter=%2F&list-type=2&prefix={s}", .{prefix}) catch return error.OutOfMemory;
+        const enc_prefix = uriEncodeQueryValue(self.gpa, prefix) catch return error.OutOfMemory;
+        defer self.gpa.free(enc_prefix);
+        const query = std.fmt.allocPrint(self.gpa, "delimiter=%2F&list-type=2&prefix={s}", .{enc_prefix}) catch return error.OutOfMemory;
         defer self.gpa.free(query);
 
         const resp = try self.doRequest(io, "GET", bucket_uri, query, &.{}, "");
@@ -1181,6 +1320,42 @@ test "S3Backend multipart UploadPartCopy + UploadPart + CompleteMultipartUpload 
     th.join();
     try testing.expect(mini.saw_copy_range.load(.acquire));
     try testing.expect(mini.saw_complete.load(.acquire));
+}
+
+test "S3Backend: RFC 3986 path percent-encoding and x-amz-meta-dgfs POSIX permission headers" {
+    const gpa = testing.allocator;
+    const enc = try uriEncodePath(gpa, "dir/rwtest01%f+a b#1");
+    defer gpa.free(enc);
+    try testing.expectEqualStrings("dir/rwtest01%25f%2Ba%20b%231", enc);
+
+    // 1. Untagged object -> posix_meta is null (statNative defaults fail-closed to root:root 0600!)
+    const h_untagged = try parseHttpHead("HTTP/1.1 200 OK\r\nContent-Length: 42\r\nETag: \"e1\"\r\n");
+    try testing.expect(h_untagged.posix_meta == null);
+
+    // 2. Explicit x-amz-meta-dgfs-* headers take precedence over fallback x-amz-meta-*
+    const h_dgfs = try parseHttpHead(
+        "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n" ++
+            "x-amz-meta-mode: 0777\r\n" ++
+            "x-amz-meta-dgfs-mode: 0640\r\n" ++
+            "x-amz-meta-dgfs-uid: 1000\r\n" ++
+            "x-amz-meta-dgfs-gid: 2000\r\n",
+    );
+    try testing.expect(h_dgfs.posix_meta != null);
+    try testing.expectEqual(@as(u32, 0o640), h_dgfs.posix_meta.?.mode);
+    try testing.expectEqual(@as(u32, 1000), h_dgfs.posix_meta.?.uid);
+    try testing.expectEqual(@as(u32, 2000), h_dgfs.posix_meta.?.gid);
+
+    // 3. Fallback standard x-amz-meta-{mode,uid,gid} headers work too
+    const h_fb = try parseHttpHead(
+        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n" ++
+            "x-amz-meta-mode: 0100755\r\n" ++
+            "x-amz-meta-uid: 500\r\n" ++
+            "x-amz-meta-gid: 501\r\n",
+    );
+    try testing.expect(h_fb.posix_meta != null);
+    try testing.expectEqual(@as(u32, 0o755), h_fb.posix_meta.?.mode);
+    try testing.expectEqual(@as(u32, 500), h_fb.posix_meta.?.uid);
+    try testing.expectEqual(@as(u32, 501), h_fb.posix_meta.?.gid);
 }
 
 test "fuzz: S3 HTTP head, chunked body, endpoint, and ListObjectsV2 XML parsers are total on arbitrary bytes" {

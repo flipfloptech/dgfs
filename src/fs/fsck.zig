@@ -16,7 +16,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const errors = @import("../core/errors.zig");
+const log = @import("../core/log.zig");
 const keyspace = @import("../meta/keyspace.zig");
+const store_mod = @import("../meta/store.zig");
 const posix_fs = @import("posix.zig");
 const quota_mod = @import("quota.zig");
 
@@ -64,7 +66,8 @@ pub const Fsck = struct {
         var dirty_inos: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer dirty_inos.deinit(self.gpa);
 
-        // 1. Scan all DOMAIN_SLOT keys (inodes, dentries, bindings).
+        // 1. Paginated scan of ALL DOMAIN_SLOT keys (inodes, dentries, bindings) —
+        //    never truncates at 65,536 keys and keeps every TiKV RPC bounded!
         var slot_pfx: [5]u8 = undefined;
         std.mem.writeInt(u32, slot_pfx[0..4], self.fs.ns_id, .big);
         slot_pfx[4] = keyspace.DOMAIN_SLOT;
@@ -73,7 +76,7 @@ pub const Fsck = struct {
 
         var tx = try self.fs.store.begin(io, .{});
         defer tx.deinit();
-        var scan = try tx.scan(self.gpa, &slot_pfx, slot_end, 65536);
+        var scan = try scanAllPrefix(&tx, self.gpa, &slot_pfx, slot_end, SCAN_PAGE_SIZE);
         defer scan.deinit(self.gpa);
 
         // First pass: collect all InodeRecords.
@@ -122,46 +125,61 @@ pub const Fsck = struct {
                     rep.binding_anomalies += 1;
                     continue;
                 };
-                if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0) {
+                if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING | keyspace.BINDING_FLAG_DIRTY_META)) != 0) {
                     dirty_inos.put(self.gpa, ino, {}) catch return error.OutOfMemory;
                 } else if (self.fs.findBackendDriver(b.backend_id)) |driver| {
                     // Verify native file/object exists on attached clean backend!
-                    if (driver.statNative(io, b.physical_key)) |_| {} else |_| {
+                    if (driver.statNative(io, b.physical_key)) |_| {} else |e| {
+                        log.warn("fsck binding anomaly: ino={d} backend={d} flags=0x{x} phys='{s}' desired='{s}' err={t}", .{
+                            ino, b.backend_id, b.flags, b.physical_key, b.desired_path, e,
+                        });
                         rep.binding_anomalies += 1;
                     }
                 }
             }
         }
 
-        // 3. Verify exact `nlink` (`C2`) for every inode.
-        var iit = inodes.iterator();
-        while (iit.next()) |entry| {
-            const ino = entry.key_ptr.*;
-            const rec = entry.value_ptr.*;
-            if ((rec.mode & linux.S.IFMT) == linux.S.IFDIR) {
-                const expected: u32 = 2 + (child_subdirs.get(ino) orelse 0);
-                if (rec.nlink != expected) rep.nlink_mismatches += 1;
-            } else {
-                const expected: u32 = ref_counts.get(ino) orelse 0;
-                if (rec.nlink != expected) rep.nlink_mismatches += 1;
-            }
-        }
-
-        // 4. Verify Orphan Queue (`0x09`) consistency.
+        // 3. Load Orphan Queue (`0x09`) first so live open-unlinked dirs (nlink==0)
+        //    are distinguished from corrupt nlink mismatches, then verify both `C2` & `0x09`!
         var orph_pfx: [6]u8 = undefined;
         std.mem.writeInt(u32, orph_pfx[0..4], self.fs.ns_id, .big);
         orph_pfx[4] = keyspace.DOMAIN_CONTROL;
         orph_pfx[5] = @backingInt(keyspace.ControlTag.orphan);
         var orph_end_buf: [6]u8 = undefined;
         const orph_end = keyspace.prefixEnd(&orph_pfx, &orph_end_buf).?;
-        var orph_scan = try tx.scan(self.gpa, &orph_pfx, orph_end, 4096);
+        var orph_scan = try scanAllPrefix(&tx, self.gpa, &orph_pfx, orph_end, SCAN_PAGE_SIZE);
         defer orph_scan.deinit(self.gpa);
+
+        var orphan_set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer orphan_set.deinit(self.gpa);
         for (orph_scan.items.items) |kv| {
             if (kv.key.len != @sizeOf(keyspace.OrphanKeyBuf)) continue;
             const ino = std.mem.readInt(u64, kv.key[6..14], .big);
+            orphan_set.put(self.gpa, ino, {}) catch return error.OutOfMemory;
             if (inodes.get(ino)) |rec| {
                 if (rec.nlink != 0) rep.orphan_anomalies += 1;
             } else {
+                rep.orphan_anomalies += 1;
+            }
+        }
+
+        // Verify exact `nlink` (`C2`) and missing orphan markers for every inode.
+        var iit = inodes.iterator();
+        while (iit.next()) |entry| {
+            const ino = entry.key_ptr.*;
+            const rec = entry.value_ptr.*;
+            if ((rec.mode & linux.S.IFMT) == linux.S.IFDIR) {
+                const sub = child_subdirs.get(ino) orelse 0;
+                if (rec.nlink == 0 and sub == 0 and orphan_set.contains(ino)) {
+                    // Valid live open-unlinked directory awaiting `releasedir`.
+                } else if (rec.nlink != 2 + sub) {
+                    rep.nlink_mismatches += 1;
+                }
+            } else {
+                const expected: u32 = ref_counts.get(ino) orelse 0;
+                if (rec.nlink != expected) rep.nlink_mismatches += 1;
+            }
+            if (rec.nlink == 0 and !orphan_set.contains(ino)) {
                 rep.orphan_anomalies += 1;
             }
         }
@@ -173,7 +191,7 @@ pub const Fsck = struct {
         mat_pfx[5] = @backingInt(keyspace.ControlTag.materialize_q);
         var mat_end_buf: [6]u8 = undefined;
         const mat_end = keyspace.prefixEnd(&mat_pfx, &mat_end_buf).?;
-        var mat_scan = try tx.scan(self.gpa, &mat_pfx, mat_end, 4096);
+        var mat_scan = try scanAllPrefix(&tx, self.gpa, &mat_pfx, mat_end, SCAN_PAGE_SIZE);
         defer mat_scan.deinit(self.gpa);
 
         var queued_inos: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -208,6 +226,42 @@ pub const Fsck = struct {
             rep.repairs_applied += fixed;
         }
         return rep;
+    }
+
+    pub const SCAN_PAGE_SIZE: u32 = 4096;
+
+    fn scanAllPrefix(tx: *store_mod.Tx, gpa: Allocator, start_pfx: []const u8, end_key: []const u8, page_size: u32) errors.Error!store_mod.ScanResult {
+        var out: store_mod.ScanResult = .{};
+        errdefer out.deinit(gpa);
+
+        var cursor = gpa.dupe(u8, start_pfx) catch return error.OutOfMemory;
+        defer gpa.free(cursor);
+
+        while (true) {
+            var page = try tx.scan(gpa, cursor, end_key, page_size);
+            defer page.deinit(gpa);
+            if (page.items.items.len == 0) break;
+
+            const got_len = page.items.items.len;
+            const last_key = page.items.items[got_len - 1].key;
+
+            // Advance cursor = last_key || 0x00 BEFORE transferring ownership of page items!
+            var next_cursor = gpa.alloc(u8, last_key.len + 1) catch return error.OutOfMemory;
+            @memcpy(next_cursor[0..last_key.len], last_key);
+            next_cursor[last_key.len] = 0x00;
+
+            out.items.ensureUnusedCapacity(gpa, got_len) catch {
+                gpa.free(next_cursor);
+                return error.OutOfMemory;
+            };
+            out.items.appendSliceAssumeCapacity(page.items.items);
+            page.items.clearRetainingCapacity();
+
+            gpa.free(cursor);
+            cursor = next_cursor;
+            if (got_len < page_size) break;
+        }
+        return out;
     }
 };
 

@@ -64,6 +64,17 @@ pub const ScanResult = struct {
     }
 };
 
+pub const BatchGetResult = struct {
+    values: []?[]u8,
+
+    pub fn deinit(self: BatchGetResult, gpa: Allocator) void {
+        for (self.values) |v| {
+            if (v) |s| gpa.free(s);
+        }
+        gpa.free(self.values);
+    }
+};
+
 /// Canonical ascending lexicographical key sort + dedup (Charter §2 level 7:
 /// all multi-key pessimistic lock acquisitions sort keys strictly ascending
 /// to guarantee deadlock freedom inside TiKV).
@@ -102,6 +113,7 @@ pub const MetaStore = struct {
     pub const VTable = struct {
         beginTx: *const fn (ptr: *anyopaque, io: Io, opts: TxOptions) errors.Error!TxHandle,
         get: *const fn (ptr: *anyopaque, tx: TxHandle, io: Io, gpa: Allocator, key: []const u8) errors.Error!?[]u8,
+        batchGet: ?*const fn (ptr: *anyopaque, tx: TxHandle, io: Io, gpa: Allocator, keys: []const []const u8) errors.Error!BatchGetResult = null,
         scan: *const fn (ptr: *anyopaque, tx: TxHandle, io: Io, gpa: Allocator, start_key: []const u8, end_key: []const u8, limit: u32) errors.Error!ScanResult,
         put: *const fn (ptr: *anyopaque, tx: TxHandle, key: []const u8, value: []const u8) errors.Error!void,
         delete: *const fn (ptr: *anyopaque, tx: TxHandle, key: []const u8) errors.Error!void,
@@ -125,6 +137,22 @@ pub const Tx = struct {
 
     pub fn get(self: *Tx, gpa: Allocator, key: []const u8) errors.Error!?[]u8 {
         return self.store.vtable.get(self.store.ptr, self.handle, self.io, gpa, key);
+    }
+
+    pub fn batchGet(self: *Tx, gpa: Allocator, keys: []const []const u8) errors.Error!BatchGetResult {
+        if (self.store.vtable.batchGet) |bg| {
+            return bg(self.store.ptr, self.handle, self.io, gpa, keys);
+        }
+        const vals = gpa.alloc(?[]u8, keys.len) catch return error.OutOfMemory;
+        @memset(vals, null);
+        errdefer {
+            for (vals) |v| if (v) |s| gpa.free(s);
+            gpa.free(vals);
+        }
+        for (keys, 0..) |k, i| {
+            vals[i] = try self.get(gpa, k);
+        }
+        return .{ .values = vals };
     }
 
     pub fn scan(self: *Tx, gpa: Allocator, start_key: []const u8, end_key: []const u8, limit: u32) errors.Error!ScanResult {

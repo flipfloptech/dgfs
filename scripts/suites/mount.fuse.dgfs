@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# mount.fuse.dgfs <dev> <mountpoint> [-o opts]
+set -euo pipefail
+
+ENV_FILE="${DGFS_FSTESTS_ENV:-/run/dgfs-fstests.env}"
+[ -f "$ENV_FILE" ] || { echo "mount.fuse.dgfs: missing $ENV_FILE" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+DEV="$1"
+MNT="$2"
+shift 2
+
+OPTS=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) OPTS="$2"; shift 2 ;;
+        -o*) OPTS="${1#-o}"; shift ;;
+        *) shift ;;
+    esac
+done
+
+if [ "$DEV" = "${TEST_LOOP:-}" ]; then
+    SET_NAME="test"
+elif [ "$DEV" = "${SCRATCH_LOOP:-}" ]; then
+    SET_NAME="scratch"
+else
+    SET_NAME="$(basename "$DEV")"
+fi
+SET_DIR="$WORK_DIR/sets/$SET_NAME"
+[ -f "$SET_DIR/meta.env" ] || { echo "mount.fuse.dgfs: set '$SET_NAME' not formatted ($SET_DIR/meta.env missing)" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$SET_DIR/meta.env"
+
+RO_FLAG=()
+EXTRA_OPTS=()
+case ",$OPTS," in
+    *,ro,*) RO_FLAG=(--ro) ;;
+esac
+case ",$OPTS," in
+    *,noatime,*) EXTRA_OPTS+=(--atime noatime) ;;
+    *,strictatime,*) EXTRA_OPTS+=(--atime strictatime) ;;
+    *,relatime,*) EXTRA_OPTS+=(--atime relatime) ;;
+esac
+case ",$OPTS," in
+    *,nodiratime,*) EXTRA_OPTS+=(--nodiratime) ;;
+esac
+case ",$OPTS," in
+    *,nodev,*) EXTRA_OPTS+=(--nodev) ;;
+esac
+case ",$OPTS," in
+    *,nosuid,*) EXTRA_OPTS+=(--nosuid) ;;
+esac
+
+MNT_TAG=$(printf '%s' "$MNT" | sha256sum | cut -c1-12)
+PID_FILE="$SET_DIR/pid-$MNT_TAG"
+LOG_FILE="$SET_DIR/daemon-$MNT_TAG.log"
+WAL_DIR="$SET_DIR/wal-$MNT_TAG"
+
+case ",$OPTS," in
+    *,remount,*)
+        if mountpoint -q "$MNT" 2>/dev/null; then
+            fusermount3 -u "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
+            if [ -f "$PID_FILE" ]; then
+                OP=$(cat "$PID_FILE" 2>/dev/null || true)
+                for _ in $(seq 1 30); do kill -0 "$OP" 2>/dev/null || break; sleep 0.1; done
+            fi
+        fi
+        ;;
+esac
+
+mkdir -p "$MNT" "$WAL_DIR"
+nohup "$DGFS_BIN" mount --pd "$PD_ADDR" --ns "$NS_ID" --cluster-pubkey "$ADMIN_PUB" --principal-id 100 \
+    --fsname "$DEV" --wal-dir "$WAL_DIR" "${RO_FLAG[@]}" "${EXTRA_OPTS[@]}" "$MNT" >"$LOG_FILE" 2>&1 </dev/null &
+PID=$!
+echo "$PID" > "$PID_FILE"
+
+for _ in $(seq 1 200); do
+    if mountpoint -q "$MNT" 2>/dev/null && stat "$MNT/.config" >/dev/null 2>&1; then
+        # S3 backends mount fail-closed (root:root 0700) by default; root explicitly
+        # opens the fresh xfstests root once so non-root fsgqa tests can traverse it.
+        if [ "${BACKEND:-}" = "s3" ] && [ ! -f "$SET_DIR/s3_opened" ] && [ "${#RO_FLAG[@]}" -eq 0 ]; then
+            chmod 0755 "$MNT" 2>/dev/null || true
+            touch "$SET_DIR/s3_opened"
+        fi
+        exit 0
+    fi
+    if ! kill -0 "$PID" 2>/dev/null; then
+        cat "$LOG_FILE" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+cat "$LOG_FILE" >&2
+exit 1

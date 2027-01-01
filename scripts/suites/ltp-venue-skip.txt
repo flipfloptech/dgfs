@@ -1,0 +1,2 @@
+# LTP tags skipped on this host venue (never a filesystem semantic).
+setsockopt11  CVE-2026-53362 RAM exhaustion test; never touches the mount and starves co-tenants.

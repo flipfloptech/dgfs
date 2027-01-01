@@ -228,6 +228,12 @@ pub fn memberKey(ns_id: u32, member_id: u64) MemberKeyBuf {
     return buf;
 }
 
+pub fn quotaPrefix(ns_id: u32) [6]u8 {
+    var buf: [6]u8 = undefined;
+    writeControlHeader(&buf, ns_id, .quota);
+    return buf;
+}
+
 pub fn quotaKey(ns_id: u32, quota_type: u8, id: u32) QuotaKeyBuf {
     var buf: QuotaKeyBuf = undefined;
     writeControlHeader(&buf, ns_id, .quota);
@@ -303,6 +309,7 @@ pub const INODE_FLAG_STRIPE: u32 = 1 << 0;
 pub const INODE_FLAG_IMMUTABLE: u32 = 1 << 1;
 pub const INODE_FLAG_APPEND: u32 = 1 << 2;
 pub const INODE_FLAG_PROJINHERIT: u32 = 1 << 3;
+pub const INODE_FLAG_NOATIME: u32 = 1 << 4;
 
 pub const InodeWire = extern struct {
     version: u8,
@@ -477,6 +484,21 @@ pub const BINDING_FLAG_DIRTY_OVERLAY: u32 = 1 << 0;
 pub const BINDING_FLAG_RENAME_PENDING: u32 = 1 << 1;
 pub const BINDING_FLAG_COW_SHARED: u32 = 1 << 2;
 pub const BINDING_FLAG_ESCAPED_NAME: u32 = 1 << 3;
+/// POSIX metadata (`mode`/`uid`/`gid`) updated in TiKV and awaiting S3 `x-amz-meta-dgfs-*` sync.
+pub const BINDING_FLAG_DIRTY_META: u32 = 1 << 4;
+
+/// True iff `rel_path` cannot safely be used verbatim as an S3 object key:
+/// exceeds 960 bytes (near S3's 1024-byte key limit), contains an ASCII control
+/// byte (`< 0x20` or `0x7F`, e.g. `\n` in LTP `dup06`/`dup203`/`dup205`) or `\`,
+/// or is non-UTF-8. Escaped keys live under `.dgfs-long/<ino>` with
+/// `BINDING_FLAG_ESCAPED_NAME` while keeping the exact POSIX name in TiKV.
+pub fn s3KeyNeedsEscape(rel_path: []const u8) bool {
+    if (rel_path.len > 960) return true;
+    for (rel_path) |c| {
+        if (c < 0x20 or c == 0x7F or c == '\\') return true;
+    }
+    return !std.unicode.utf8ValidateSlice(rel_path);
+}
 
 pub const BindingHeaderWire = extern struct {
     version: u8,

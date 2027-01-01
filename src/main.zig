@@ -608,6 +608,16 @@ fn fsReadWalBridge(ctx: *anyopaque, io: std.Io, wal_node_id: u64, wal_data_offse
     return fs.readWalExtent(io, wal_node_id, wal_data_offset, dst);
 }
 
+fn fsOnMaterializedBridge(ctx: *anyopaque, io: std.Io, ino: u64) void {
+    const fs: *gfs.fs.PosixFs = @ptrCast(@alignCast(ctx));
+    fs.invalidateOpenFile(io, ino);
+}
+
+fn fsIsActivelyOpenBridge(ctx: *anyopaque, io: std.Io, ino: u64) bool {
+    const fs: *gfs.fs.PosixFs = @ptrCast(@alignCast(ctx));
+    return fs.isActivelyOpenForWrite(io, ino);
+}
+
 const WatcherInvalCtx = struct {
     coherence: *gfs.coherence.CoherenceNode,
     io: std.Io,
@@ -620,7 +630,20 @@ fn watcherInvalBridge(ctx: *anyopaque, ino: u64) void {
     wc.coherence.invalidateLocal(ino);
 }
 
+fn raiseSoftNofileLimit() void {
+    var rl: linux.rlimit = .{ .cur = 0, .max = 0 };
+    if (linux.errno(linux.prlimit(0, .NOFILE, null, &rl)) != .SUCCESS) return;
+    const target: u64 = @min(rl.max, 65536);
+    if (target > rl.cur) {
+        var next = rl;
+        next.cur = target;
+        _ = linux.prlimit(0, .NOFILE, &next, null);
+    }
+}
+
 fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    raiseSoftNofileLimit();
+    _ = gfs.core.harden.setIoFlusher();
     const pd = getFlag(args, "--pd") orelse {
         try stderr.writeAll("Usage: dgfs mount --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>] [--peer-listen <ip:port> --member-key <0600-keyfile>] [--wal-dir <dir>] [--ro] <mountpoint>\n");
         return error.InvalidArgument;
@@ -634,7 +657,21 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const member_id: u64 = if (getFlag(args, "--member-id")) |s| try std.fmt.parseInt(u64, s, 10) else principal_id;
     const member_key_path = getFlag(args, "--member-key");
     const wal_dir = getFlag(args, "--wal-dir") orelse gfs.core.knobs.parseStr(env.get("GFS_WAL_DIR"));
-    const read_only = hasFlag(args, "--ro");
+    const fsname = getFlag(args, "--fsname") orelse "dgfs";
+    var read_only = hasFlag(args, "--ro");
+    var no_dev = hasFlag(args, "--nodev");
+    var no_suid = hasFlag(args, "--nosuid");
+    var atime_mode: gfs.fs.posix.AtimeMode = .relatime;
+    var no_dir_atime = hasFlag(args, "--nodiratime");
+    if (getFlag(args, "--atime")) |am| {
+        if (std.mem.eql(u8, am, "noatime")) {
+            atime_mode = .noatime;
+        } else if (std.mem.eql(u8, am, "strictatime")) {
+            atime_mode = .strictatime;
+        } else if (std.mem.eql(u8, am, "relatime")) {
+            atime_mode = .relatime;
+        } else return error.InvalidArgument;
+    }
 
     // Harden daemon process against core-dump / ptrace key leaks (charter §9).
     _ = gfs.core.harden.hardenDaemonProcess();
@@ -680,6 +717,21 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
                 webui_uid = try std.fmt.parseInt(u32, opt["webui_uid=".len..], 10);
             } else if (std.mem.startsWith(u8, opt, "webui_gid=")) {
                 webui_gid = try std.fmt.parseInt(u32, opt["webui_gid=".len..], 10);
+            } else if (std.mem.eql(u8, opt, "ro")) {
+                read_only = true;
+                webui_ro = true;
+            } else if (std.mem.eql(u8, opt, "noatime")) {
+                atime_mode = .noatime;
+            } else if (std.mem.eql(u8, opt, "strictatime")) {
+                atime_mode = .strictatime;
+            } else if (std.mem.eql(u8, opt, "relatime")) {
+                atime_mode = .relatime;
+            } else if (std.mem.eql(u8, opt, "nodiratime")) {
+                no_dir_atime = true;
+            } else if (std.mem.eql(u8, opt, "nodev")) {
+                no_dev = true;
+            } else if (std.mem.eql(u8, opt, "nosuid")) {
+                no_suid = true;
             }
         }
     }
@@ -728,6 +780,9 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
 
     var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, policy);
     defer fs.deinit();
+    fs.atime_mode = atime_mode;
+    fs.no_dir_atime = no_dir_atime;
+    fs.read_only = read_only;
     if (local_wal) |w| {
         fs.attachWal(w);
         if (coherence_node) |c| c.setWalReadCallback(w, localWalReadBridge);
@@ -740,6 +795,9 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     var map_overrides = try parseMapOverrides(gpa, args);
     defer map_overrides.deinit(gpa);
     try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, true, stderr);
+    if (!read_only) {
+        gfs.data.Reconciler.init(gpa, fs).ensureMountPrefixes(io) catch {};
+    }
 
     // Install SIGINT/SIGTERM handlers for clean unmount.
     const sa: linux.Sigaction = .{
@@ -757,6 +815,10 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         .routeLogicalPath = fsRouteLogicalBridge,
         .readWal = fsReadWalBridge,
     }, env);
+    mat.on_materialized_ctx = fs;
+    mat.on_materialized_fn = fsOnMaterializedBridge;
+    mat.skip_active_ctx = fs;
+    mat.skip_active_fn = fsIsActivelyOpenBridge;
     if (local_wal != null) try mat.startBackground(io);
     defer mat.stopBackground();
 
@@ -771,10 +833,24 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     try ext_watcher.start();
     defer ext_watcher.stop();
 
+    const peer_str: []const u8 = if (coherence_node) |c| c.advertise_addr else "standalone";
+    const config_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"pd\":\"{s}\",\"ns\":{d},\"cluster_pubkey\":\"{s}\",\"principal_id\":{d},\"mountpoint\":\"{s}\",\"peer_addr\":\"{s}\"}}\n",
+        .{ pd, ns_id, pk_hex, principal_id, mountpoint, peer_str },
+    );
+    defer gpa.free(config_json);
+
     const session = try gfs.fuse.FuseSession.mount(gpa, io, fs, .{
         .mountpoint = mountpoint,
+        .fsname = fsname,
         .read_only = read_only,
+        .no_dev = no_dev,
+        .no_suid = no_suid,
+        .atime_mode = atime_mode,
+        .no_dir_atime = no_dir_atime,
         .coherence = coherence_node,
+        .config_json = config_json,
     });
     defer session.unmount();
 
@@ -826,8 +902,8 @@ fn cmdMount(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     try stdout.flush();
     try stderr.flush();
 
-    while (!g_stop_signal.load(.acquire)) {
-        io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+    while (!g_stop_signal.load(.acquire) and !session.isStopped()) {
+        io.sleep(std.Io.Duration.fromMilliseconds(100), .awake) catch {};
     }
 }
 
@@ -952,14 +1028,190 @@ fn cmdQuota(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     return error.InvalidArgument;
 }
 
+const DiscoveredConn = struct {
+    pd: []u8,
+    pk_hex: []u8,
+    ns_id: u32,
+    principal_id: u64,
+    mount_root: ?[]u8 = null,
+
+    fn deinit(self: DiscoveredConn, gpa: std.mem.Allocator) void {
+        gpa.free(self.pd);
+        gpa.free(self.pk_hex);
+        if (self.mount_root) |m| gpa.free(m);
+    }
+};
+
+fn getCwdAlloc(gpa: std.mem.Allocator) ![]u8 {
+    var buf: [linux.PATH_MAX]u8 = undefined;
+    const rc = linux.getcwd(&buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS) return gfs.core.errors.fromErrno(linux.errno(rc));
+    const s = std.mem.sliceTo(&buf, 0);
+    return gpa.dupe(u8, s);
+}
+
+fn normalizeAbsPath(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
+    const joined = if (input.len > 0 and input[0] == '/')
+        try gpa.dupe(u8, input)
+    else blk: {
+        const cwd = try getCwdAlloc(gpa);
+        defer gpa.free(cwd);
+        if (input.len == 0 or std.mem.eql(u8, input, ".")) break :blk try gpa.dupe(u8, cwd);
+        break :blk try std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), input });
+    };
+    defer gpa.free(joined);
+
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+    var it = std.mem.splitScalar(u8, joined, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(gpa, seg);
+    }
+    if (parts.items.len == 0) return gpa.dupe(u8, "/");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (parts.items) |p| {
+        try out.append(gpa, '/');
+        try out.appendSlice(gpa, p);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn readSmallFileAlloc(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
+    if (path.len == 0 or path.len >= linux.PATH_MAX) return null;
+    var pz: [linux.PATH_MAX]u8 = undefined;
+    @memcpy(pz[0..path.len], path);
+    pz[path.len] = 0;
+    const fd_rc = linux.openat(linux.AT.FDCWD, @ptrCast(&pz), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = linux.read(fd, buf[total..].ptr, buf.len - total);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        if (rc == 0) break;
+        total += rc;
+    }
+    if (total == 0) return null;
+    return gpa.dupe(u8, buf[0..total]) catch null;
+}
+
+/// Walk up parent directories from `hint_path` (or cwd) looking for a mounted
+/// dgfs root containing virtual `.config` (`<mountpoint>/.config`).
+fn discoverMountConfig(gpa: std.mem.Allocator, hint_path: ?[]const u8) ?DiscoveredConn {
+    const start_abs = normalizeAbsPath(gpa, hint_path orelse ".") catch return null;
+    defer gpa.free(start_abs);
+
+    const CfgJson = struct {
+        pd: []const u8,
+        ns: u32 = 1,
+        cluster_pubkey: []const u8,
+        principal_id: u64 = gfs.core.rbac.ROOT_ADMIN_ID,
+        mountpoint: ?[]const u8 = null,
+    };
+
+    var cur: []const u8 = start_abs;
+    while (true) {
+        const probe = if (std.mem.eql(u8, cur, "/"))
+            gpa.dupe(u8, "/.config") catch return null
+        else
+            std.fmt.allocPrint(gpa, "{s}/.config", .{cur}) catch return null;
+        defer gpa.free(probe);
+
+        if (readSmallFileAlloc(gpa, probe)) |raw| {
+            defer gpa.free(raw);
+            if (std.json.parseFromSlice(CfgJson, gpa, raw, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                const pd_d = gpa.dupe(u8, parsed.value.pd) catch return null;
+                errdefer gpa.free(pd_d);
+                const pk_d = gpa.dupe(u8, parsed.value.cluster_pubkey) catch return null;
+                errdefer gpa.free(pk_d);
+                const mnt_d = gpa.dupe(u8, cur) catch return null;
+                return .{
+                    .pd = pd_d,
+                    .pk_hex = pk_d,
+                    .ns_id = parsed.value.ns,
+                    .principal_id = parsed.value.principal_id,
+                    .mount_root = mnt_d,
+                };
+            } else |_| {}
+        }
+
+        if (std.mem.eql(u8, cur, "/")) break;
+        const slash = std.mem.lastIndexOfScalar(u8, cur, '/') orelse break;
+        cur = if (slash == 0) "/" else cur[0..slash];
+    }
+    return null;
+}
+
+/// Resolve cluster connection parameters: explicit CLI flags override `.config`
+/// auto-discovered from `hint_path` (or cwd).
+fn resolveClusterConn(gpa: std.mem.Allocator, args: []const []const u8, hint_path: ?[]const u8) !DiscoveredConn {
+    const disc = discoverMountConfig(gpa, hint_path);
+    errdefer if (disc) |d| d.deinit(gpa);
+
+    const pd_flag = getFlag(args, "--pd");
+    const pk_flag = getFlag(args, "--cluster-pubkey");
+    const ns_flag = getFlag(args, "--ns");
+    const pr_flag = getFlag(args, "--principal-id");
+
+    const pd_src = pd_flag orelse (if (disc) |d| d.pd else return error.InvalidArgument);
+    const pk_src = pk_flag orelse (if (disc) |d| d.pk_hex else return error.InvalidArgument);
+    const ns_id: u32 = if (ns_flag) |s| try std.fmt.parseInt(u32, s, 10) else (if (disc) |d| d.ns_id else 1);
+    const principal_id: u64 = if (pr_flag) |s| try std.fmt.parseInt(u64, s, 10) else (if (disc) |d| d.principal_id else gfs.core.rbac.ROOT_ADMIN_ID);
+
+    const pd_out = try gpa.dupe(u8, pd_src);
+    errdefer gpa.free(pd_out);
+    const pk_out = try gpa.dupe(u8, pk_src);
+    errdefer gpa.free(pk_out);
+    const mnt_out: ?[]u8 = if (disc) |d| (if (d.mount_root) |m| try gpa.dupe(u8, m) else null) else null;
+
+    if (disc) |d| d.deinit(gpa);
+    return .{
+        .pd = pd_out,
+        .pk_hex = pk_out,
+        .ns_id = ns_id,
+        .principal_id = principal_id,
+        .mount_root = mnt_out,
+    };
+}
+
+/// Convert a user-supplied filesystem path (relative or mounted absolute path)
+/// to a dgfs global logical path (e.g. `/mnt/dgfs/local/a.txt` -> `/local/a.txt`).
+fn toLogicalPath(gpa: std.mem.Allocator, mount_root: ?[]const u8, input: []const u8) ![]u8 {
+    if (mount_root) |root| {
+        const abs = try normalizeAbsPath(gpa, input);
+        defer gpa.free(abs);
+        const trim_root = std.mem.trimEnd(u8, root, "/");
+        if (std.mem.eql(u8, abs, trim_root)) return gpa.dupe(u8, "/");
+        if (abs.len > trim_root.len and std.mem.startsWith(u8, abs, trim_root) and abs[trim_root.len] == '/') {
+            return gpa.dupe(u8, abs[trim_root.len..]);
+        }
+        // Also accept explicit logical paths (e.g. `/local/a.txt`) if caller passed them directly.
+        if (input.len > 0 and input[0] == '/') return gpa.dupe(u8, input);
+        return error.InvalidArgument;
+    }
+    if (input.len == 0 or input[0] != '/') return error.InvalidArgument;
+    return gpa.dupe(u8, input);
+}
+
 fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
-    const pd = getFlag(args, "--pd") orelse {
-        try stderr.writeAll("Usage: dgfs fsck --pd <ip:port> --cluster-pubkey <hex> [--repair]\n");
+    const conn = resolveClusterConn(gpa, args, null) catch {
+        try stderr.writeAll("Usage: dgfs fsck [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair]\n  (Run inside a mounted dgfs tree to auto-discover .config, or pass --pd/--cluster-pubkey.)\n");
         return error.InvalidArgument;
     };
-    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
-    const root_pk = try hexDecode32(pk_hex);
-    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    defer conn.deinit(gpa);
+    const root_pk = try hexDecode32(conn.pk_hex);
+    const ns_id = conn.ns_id;
+    const pd = conn.pd;
     const repair = hasFlag(args, "--repair");
 
     const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
@@ -991,17 +1243,19 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
         rep.quota_mismatches,
         rep.repairs_applied,
     });
+    try stdout.flush();
     if (!rep.isClean() and rep.repairs_applied == 0) return error.Corrupt;
 }
 
 fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
-    const pd = getFlag(args, "--pd") orelse {
-        try stderr.writeAll("Usage: dgfs status --pd <ip:port> --cluster-pubkey <hex> [--ns <id>]\n");
+    const conn = resolveClusterConn(gpa, args, null) catch {
+        try stderr.writeAll("Usage: dgfs status [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]]\n  (Run inside a mounted dgfs tree to auto-discover .config, or pass --pd/--cluster-pubkey.)\n");
         return error.InvalidArgument;
     };
-    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
-    const root_pk = try hexDecode32(pk_hex);
-    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
+    defer conn.deinit(gpa);
+    const root_pk = try hexDecode32(conn.pk_hex);
+    const ns_id = conn.ns_id;
+    const pd = conn.pd;
 
     const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
     defer tikv.deinit(io);
@@ -1143,31 +1397,41 @@ fn cmdBench(gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Wr
 }
 
 fn cmdClone(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
-    const pd = getFlag(args, "--pd") orelse {
-        try stderr.writeAll("Usage: dgfs clone --pd <ip:port> --cluster-pubkey <hex> [--ns <id>] [--principal-id <id>] <src_path> <dst_path>\n");
+    if (args.len < 2) {
+        try stderr.writeAll("Usage: dgfs clone [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>] [--principal-id <id>]] <src_path> <dst_path>\n  (Inside a dgfs mount, cluster settings are auto-discovered from <mount>/.config.)\n");
+        return error.InvalidArgument;
+    }
+    const raw_src = args[args.len - 2];
+    const raw_dst = args[args.len - 1];
+    if (std.mem.startsWith(u8, raw_src, "--") or std.mem.startsWith(u8, raw_dst, "--")) {
+        try stderr.writeAll("Usage: dgfs clone [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>] [--principal-id <id>]] <src_path> <dst_path>\n");
+        return error.InvalidArgument;
+    }
+
+    const conn = resolveClusterConn(gpa, args[0 .. args.len - 2], raw_src) catch {
+        try stderr.writeAll("Error: could not locate <mount>/.config from source path or cwd — pass --pd <ip:port> --cluster-pubkey <hex> or run against a mounted dgfs path.\n");
         return error.InvalidArgument;
     };
-    const pk_hex = getFlag(args, "--cluster-pubkey") orelse return error.InvalidArgument;
-    const root_pk = try hexDecode32(pk_hex);
-    const ns_id: u32 = if (getFlag(args, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
-    const principal_id: u64 = if (getFlag(args, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
-    if (args.len < 2) return error.InvalidArgument;
-    const src_path = args[args.len - 2];
-    const dst_path = args[args.len - 1];
-    if (src_path.len == 0 or src_path[0] != '/' or dst_path.len == 0 or dst_path[0] != '/') return error.InvalidArgument;
+    defer conn.deinit(gpa);
+    const root_pk = try hexDecode32(conn.pk_hex);
 
-    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    const src_path = try toLogicalPath(gpa, conn.mount_root, raw_src);
+    defer gpa.free(src_path);
+    const dst_path = try toLogicalPath(gpa, conn.mount_root, raw_dst);
+    defer gpa.free(dst_path);
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, conn.pd);
     defer tikv.deinit(io);
-    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), conn.ns_id, root_pk);
     const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
     var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
     defer bes.deinit(gpa);
 
-    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), ns_id, 0xD6F5_5700_0001, principal_id, pol);
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), conn.ns_id, 0xD6F5_5700_0001, conn.principal_id, pol);
     defer fs.deinit();
-    var map_overrides = try parseMapOverrides(gpa, args);
+    var map_overrides = try parseMapOverrides(gpa, args[0 .. args.len - 2]);
     defer map_overrides.deinit(gpa);
-    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, principal_id, true, stderr);
+    try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, conn.principal_id, true, stderr);
 
     const src_st = try fs.resolvePath(io, src_path);
     const slash = std.mem.lastIndexOfScalar(u8, dst_path, '/') orelse return error.InvalidArgument;
@@ -1176,7 +1440,7 @@ fn cmdClone(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     const dst_parent = try fs.resolvePath(io, dst_dir);
 
     const t0 = gfs.core.clock.monotonicNs();
-    const res = try fs.cloneFile(io, .{ .uid = 0, .gid = 0, .pid = 0 }, src_st.ino, dst_parent.ino, dst_name);
+    const res = try fs.cloneFile(io, .{ .uid = linux.getuid(), .gid = linux.getgid(), .pid = @intCast(linux.getpid()) }, src_st.ino, dst_parent.ino, dst_name);
     const dt_us = (gfs.core.clock.monotonicNs() -| t0) / 1000;
     try stdout.print("Cloned {s} -> {s} (ino={d}, size={d} B, {d} us)\n", .{ src_path, dst_path, res.ino, res.rec.size, dt_us });
 }
@@ -1191,9 +1455,9 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
         \\  dgfs backend <add|remove|list|scan> --pd <ip:port> ...
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
-        \\  dgfs fsck    --pd <ip:port> --cluster-pubkey <hex> [--repair]
-        \\  dgfs status  --pd <ip:port> --cluster-pubkey <hex> [--ns <id>]
-        \\  dgfs clone   --pd <ip:port> --cluster-pubkey <hex> [--ns <id>] <src_path> <dst_path>
+        \\  dgfs fsck    [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair]
+        \\  dgfs status  [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]]
+        \\  dgfs clone   [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] <src_path> <dst_path>
         \\  dgfs bench   <mounted-dir> [--files <N>] [--size-mb <M>]
         \\  dgfs mount   --pd <ip:port> --cluster-pubkey <hex> [--principal-id <id>]
         \\               [--map <id|name>=<local_path>] [--peer-listen <ip:port> --member-key <0600-keyfile>]
@@ -1201,6 +1465,9 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs materialize --pd <ip:port> --cluster-pubkey <hex> [--wal-dir <dir>] [--member-id <id>]
         \\  dgfs --version
         \\  dgfs --help
+        \\
+        \\Tip: Mounted filesystems expose public cluster settings read-only at <mount>/.config,
+        \\     so `dgfs clone`, `dgfs status`, and `dgfs fsck` work with zero cluster flags!
         \\
         \\Philosophies: 1. KISS  2. Performant  3. Beautiful  4. Secure
         \\

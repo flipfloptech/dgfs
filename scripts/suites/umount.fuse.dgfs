@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# umount.fuse [-t fuse.dgfs] <mountpoint_or_dev>
+# Orderly unmount for xfstests: unmounts FUSE cleanly and waits for the dgfs
+# daemon PID to finish flushing and exit before returning to check/fsck!
+set -euo pipefail
+
+ENV_FILE="${DGFS_FSTESTS_ENV:-/run/dgfs-fstests.env}"
+[ -f "$ENV_FILE" ] && source "$ENV_FILE"
+
+TARGET=""
+FLAGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -t) shift 2 ;;
+        -l) FLAGS+=(-l); shift ;;
+        -f) FLAGS+=(-f); shift ;;
+        -*) shift ;;
+        *) TARGET="$1"; shift ;;
+    esac
+done
+
+[ -n "$TARGET" ] || exit 1
+
+MNT="$TARGET"
+SET_NAME=""
+if [ -n "${WORK_DIR:-}" ]; then
+    if [ "$TARGET" = "$WORK_DIR/mnt-test" ] || [ "$TARGET" = "${TEST_LOOP:-}" ]; then
+        MNT="$WORK_DIR/mnt-test"
+        SET_NAME="test"
+    elif [ "$TARGET" = "$WORK_DIR/mnt-scratch" ] || [ "$TARGET" = "${SCRATCH_LOOP:-}" ]; then
+        MNT="$WORK_DIR/mnt-scratch"
+        SET_NAME="scratch"
+    fi
+fi
+
+# Unmount via kernel umount -i (avoids recursing back into umount.fuse!).
+if mountpoint -q "$MNT" 2>/dev/null; then
+    umount -i "${FLAGS[@]}" "$MNT" 2>/dev/null || fusermount3 -u "$MNT" 2>/dev/null || umount -i -l "$MNT" 2>/dev/null || true
+fi
+
+# Wait for dgfs daemon(s) for this mountpoint to exit cleanly on FUSE_DESTROY before returning to fsck/remount.
+if [ -n "${WORK_DIR:-}" ]; then
+    MNT_TAG=$(printf '%s' "$MNT" | sha256sum | cut -c1-12)
+    for pf in "$WORK_DIR"/sets/*/pid-"$MNT_TAG" "$WORK_DIR/sets/${SET_NAME:-__none__}/pid"; do
+        [ -f "$pf" ] || continue
+        PID=$(cat "$pf" 2>/dev/null || true)
+        if [ -n "$PID" ]; then
+            for _ in $(seq 1 300); do
+                kill -0 "$PID" 2>/dev/null || break
+                sleep 0.05
+            done
+            if kill -0 "$PID" 2>/dev/null; then
+                kill -TERM "$PID" 2>/dev/null || true
+                for _ in $(seq 1 40); do
+                    kill -0 "$PID" 2>/dev/null || break
+                    sleep 0.05
+                done
+            fi
+            kill -9 "$PID" 2>/dev/null || true
+        fi
+        rm -f "$pf"
+    done
+fi
+exit 0

@@ -1,0 +1,5 @@
+# xfstests tests excluded on this host venue (host hazard or upstream stock Linux FUSE kernel gap, never a dgfs semantic defect).
+generic/424  Stock Linux 7.4 fuse.ko (fuse_do_statx/fuse_fillattr/fuse_fileattr_set) never propagates STATX_ATTR_{IMMUTABLE,APPEND} into kstat->attributes, and xfstests stat_test.c:593 ignores stx_attributes_mask (dgfs populates fuse_statx.attributes + attributes_mask and rejects unsupported chattr flags with EOPNOTSUPP).
+generic/504  Stock Linux 7.4 fuse_file_flock delegates flock(2) to the FUSE daemon whenever FUSE_FLOCK_LOCKS is negotiated (required for distributed cross-node flock coherence) and never inserts local entries into /proc/locks.
+generic/650  CPU hotplug stress on AMD Strix Halo leaves offlined CPUs unable to report alive state until reboot.
+generic/798  cachestat() dirty-page test requires delayed kernel writeback (explicitly excludes -o sync/-o dax); dgfs intentionally runs FUSE write-through (no FUSE_WRITEBACK_CACHE) for immediate cross-node write coherence, so kernel Dirty=0 after pwrite(2).

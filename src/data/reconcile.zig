@@ -85,42 +85,103 @@ pub const Reconciler = struct {
         return total;
     }
 
+    /// Ensure every attached active backend's `mount_prefix` directory exists in TiKV
+    /// with authentic initial permissions:
+    ///   - POSIX backends (`local`/`nfs`/`smb`): inherits real backing `(mode, uid, gid)`.
+    ///   - Object/S3 backends: fail-closed `root:root` (`0:0`) `0700` until root opens it up.
+    pub fn ensureMountPrefixes(self: *const Reconciler, io: Io) errors.Error!void {
+        for (self.fs.backends.items) |*be| {
+            if (be.config.state == .offline) continue;
+            _ = self.ensureLogicalDir(io, be) catch |err| switch (err) {
+                error.PermissionDenied, error.ReadOnlyFileSystem => continue,
+                else => return err,
+            };
+        }
+    }
+
     /// Scan one federated backend recursively from its `mount_prefix` root.
     pub fn scanBackend(self: *const Reconciler, io: Io, be: *const posix_fs.MountedBackendEntry) errors.Error!ReconcileReport {
         var rep: ReconcileReport = .{};
 
-        // Ensure the backend's mount_prefix directory exists in TiKV!
-        const root_dir_ino = try self.ensureLogicalDir(io, be.config.mount_prefix, be.config.backend_id);
+        // Ensure the backend's mount_prefix directory exists in TiKV with authentic permissions!
+        const root_dir_ino = try self.ensureLogicalDir(io, be);
         try self.scanDirRecursive(io, be, root_dir_ino, "", 0, &rep);
         return rep;
     }
 
-    fn ensureLogicalDir(self: *const Reconciler, io: Io, prefix: []const u8, backend_id: u32) errors.Error!u64 {
-        if (std.mem.eql(u8, prefix, "/")) return keyspace.ROOT_INO;
+    fn initialDirMeta(be: *const posix_fs.MountedBackendEntry, io: Io, rel_path: []const u8) backend_mod.PosixMeta {
+        if (be.driver.capabilities().has_native_posix_perms) {
+            if (be.driver.statNative(io, rel_path)) |st| {
+                return .{
+                    .mode = st.mode & 0o7777,
+                    .uid = st.uid,
+                    .gid = st.gid,
+                };
+            } else |_| {}
+        }
+        // Fail-closed S3 / non-POSIX default: root:root 0700 so ONLY root can access/chmod/chown!
+        return .{ .mode = 0o700, .uid = 0, .gid = 0 };
+    }
+
+    fn stampDirInodeMeta(
+        self: *const Reconciler,
+        io: Io,
+        ino: u64,
+        meta: backend_mod.PosixMeta,
+        backend_id: ?u32,
+        only_if_uninitialized_root: bool,
+    ) errors.Error!void {
+        var tx = try self.fs.store.begin(io, .{});
+        defer tx.deinit();
+        const ik = keyspace.inodeKey(self.fs.ns_id, ino);
+        if (try tx.get(self.gpa, &ik)) |raw| {
+            defer self.gpa.free(raw);
+            var rec = keyspace.InodeRecord.decode(raw) catch return error.Corrupt;
+            if (only_if_uninitialized_root and (rec.backend_id != 0 or rec.dir_epoch != 0)) return;
+            rec.mode = linux.S.IFDIR | (meta.mode & 0o7777);
+            rec.uid = meta.uid;
+            rec.gid = meta.gid;
+            if (backend_id) |bid| {
+                if (rec.backend_id == 0) rec.backend_id = bid;
+            }
+            var ibuf: [keyspace.InodeRecord.wire_len]u8 = undefined;
+            rec.encode(&ibuf);
+            try tx.put(&ik, &ibuf);
+            _ = try tx.commit();
+        }
+    }
+
+    fn ensureLogicalDir(self: *const Reconciler, io: Io, be: *const posix_fs.MountedBackendEntry) errors.Error!u64 {
+        const prefix = be.config.mount_prefix;
+        const backend_id = be.config.backend_id;
+        const root_meta = initialDirMeta(be, io, "");
+        if (std.mem.eql(u8, prefix, "/")) {
+            try self.stampDirInodeMeta(io, keyspace.ROOT_INO, root_meta, backend_id, true);
+            return keyspace.ROOT_INO;
+        }
+        const trimmed = std.mem.trim(u8, prefix, "/");
+        var total_segs: usize = 0;
+        {
+            var cnt_it = std.mem.splitScalar(u8, trimmed, '/');
+            while (cnt_it.next()) |seg| if (seg.len > 0) {
+                total_segs += 1;
+            };
+        }
         var cur_ino: u64 = keyspace.ROOT_INO;
-        var it = std.mem.splitScalar(u8, std.mem.trim(u8, prefix, "/"), '/');
+        var seen_segs: usize = 0;
+        var it = std.mem.splitScalar(u8, trimmed, '/');
         while (it.next()) |seg| {
             if (seg.len == 0) continue;
+            seen_segs += 1;
+            const is_leaf = (seen_segs == total_segs);
             if (self.fs.lookup(io, cur_ino, seg)) |st| {
                 cur_ino = st.ino;
             } else |_| {
-                const mk = try self.fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 0 }, cur_ino, seg, 0o755);
+                const meta: backend_mod.PosixMeta = if (is_leaf) root_meta else .{ .mode = 0o755, .uid = 0, .gid = 0 };
+                const mk = try self.fs.mkdir(io, .{ .uid = meta.uid, .gid = meta.gid, .pid = 0 }, cur_ino, seg, meta.mode);
                 cur_ino = mk.ino;
-                // Tag top-level prefix directory with backend_id for 2-client RBAC visibility!
-                var tx = try self.fs.store.begin(io, .{});
-                defer tx.deinit();
-                const ik = keyspace.inodeKey(self.fs.ns_id, cur_ino);
-                if (try tx.get(self.gpa, &ik)) |raw| {
-                    defer self.gpa.free(raw);
-                    var rec = keyspace.InodeRecord.decode(raw) catch return error.Corrupt;
-                    if (rec.backend_id == 0) {
-                        rec.backend_id = backend_id;
-                        var ibuf: [keyspace.InodeRecord.wire_len]u8 = undefined;
-                        rec.encode(&ibuf);
-                        try tx.put(&ik, &ibuf);
-                        _ = try tx.commit();
-                    }
-                }
+                // Preserve exact backing perms & tag prefix directory with backend_id for RBAC visibility!
+                try self.stampDirInodeMeta(io, cur_ino, meta, backend_id, false);
             }
         }
         return cur_ino;
@@ -148,7 +209,9 @@ pub const Reconciler = struct {
             // Skip internal GFS conflict/orphan/identity dotfiles so we never ingest or quarantine them!
             if (std.mem.indexOf(u8, nent.name, ".gfs-conflict-") != null) continue;
             if (std.mem.eql(u8, nent.name, backend_mod.identity.STAMP_FILENAME) or
-                std.mem.startsWith(u8, nent.name, ".dgfs-backend-id.tmp.")) continue;
+                std.mem.startsWith(u8, nent.name, ".dgfs-backend-id.tmp.") or
+                std.mem.startsWith(u8, nent.name, ".dgfs-obj-") or
+                std.mem.eql(u8, nent.name, ".dgfs-long")) continue;
             native_seen.put(self.gpa, nent.name, {}) catch return error.OutOfMemory;
 
             const child_rel = if (rel_dir.len == 0)
@@ -161,7 +224,15 @@ pub const Reconciler = struct {
                 const sub_ino: u64 = if (self.fs.lookup(io, dir_ino, nent.name)) |st|
                     st.ino
                 else |_| blk: {
-                    const mk = try self.fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 0 }, dir_ino, nent.name, 0o755);
+                    // On object/S3 backends (`!supports_random_write`), "directories" are virtual
+                    // key prefixes: do NOT resurrect a renamed/deleted directory if every object
+                    // underneath it is already owned in TiKV via `revPathIdx`/`cowRef`!
+                    if (!be.driver.capabilities().supports_random_write) {
+                        if (!(self.hasUnownedNativeDescendant(io, be, child_rel, depth + 1) catch false)) continue;
+                    }
+                    const dmeta = initialDirMeta(be, io, child_rel);
+                    const mk = try self.fs.mkdir(io, .{ .uid = dmeta.uid, .gid = dmeta.gid, .pid = 0 }, dir_ino, nent.name, dmeta.mode);
+                    try self.stampDirInodeMeta(io, mk.ino, dmeta, be.config.backend_id, false);
                     rep.ingested += 1;
                     stats.external_ingested.inc();
                     break :blk mk.ino;
@@ -178,6 +249,8 @@ pub const Reconciler = struct {
                 try self.reconcileExistingFile(io, be, dir_ino, nent.name, existing, child_rel, nstat, rep);
             } else |err| {
                 if (err == error.FileNotFound) {
+                    // Never falsely re-ingest a shared CoW or surviving-hardlink backing file!
+                    if (self.fs.isOwnedNativeKey(io, be.config.backend_id, child_rel) catch false) continue;
                     try self.ingestExternalFile(io, be, dir_ino, nent.name, child_rel, nstat, rep);
                 }
             }
@@ -216,6 +289,33 @@ pub const Reconciler = struct {
         }
     }
 
+    fn hasUnownedNativeDescendant(
+        self: *const Reconciler,
+        io: Io,
+        be: *const posix_fs.MountedBackendEntry,
+        rel_dir: []const u8,
+        depth: u8,
+    ) errors.Error!bool {
+        if (depth > 32) return false;
+        var native_list = be.driver.listDir(io, self.gpa, rel_dir) catch return false;
+        defer native_list.deinit(self.gpa);
+        for (native_list.entries.items) |nent| {
+            if (std.mem.indexOf(u8, nent.name, ".gfs-conflict-") != null) continue;
+            if (std.mem.eql(u8, nent.name, backend_mod.identity.STAMP_FILENAME) or
+                std.mem.startsWith(u8, nent.name, ".dgfs-backend-id.tmp.") or
+                std.mem.startsWith(u8, nent.name, ".dgfs-obj-") or
+                std.mem.eql(u8, nent.name, ".dgfs-long")) continue;
+            const child_rel = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ rel_dir, nent.name }) catch return error.OutOfMemory;
+            defer self.gpa.free(child_rel);
+            if (nent.is_dir) {
+                if (try self.hasUnownedNativeDescendant(io, be, child_rel, depth + 1)) return true;
+            } else {
+                if (!(self.fs.isOwnedNativeKey(io, be.config.backend_id, child_rel) catch true)) return true;
+            }
+        }
+        return false;
+    }
+
     fn ingestExternalFile(
         self: *const Reconciler,
         io: Io,
@@ -227,7 +327,14 @@ pub const Reconciler = struct {
         rep: *ReconcileReport,
     ) errors.Error!void {
         const now: i64 = @intCast(clock.realtimeCoarseS() * @as(u64, std.time.ns_per_s));
-        const mode = linux.S.IFREG | (if ((nstat.mode & 0o7777) != 0) (nstat.mode & 0o7777) else @as(u32, 0o644));
+        // Preserve authentic backing/S3-header permissions (including 0000!).
+        // Security (Philosophy #4): strip S_ISUID|S_ISGID on untrusted external S3 ingest
+        // so an external bucket writer cannot plant a setuid-root binary into dgfs!
+        var perm_bits = nstat.mode & 0o7777;
+        if (!be.driver.capabilities().has_native_posix_perms) {
+            perm_bits &= ~@as(u32, linux.S.ISUID | linux.S.ISGID);
+        }
+        const mode = linux.S.IFREG | perm_bits;
         const mtime = if (nstat.mtime_ns > 0) nstat.mtime_ns else now;
 
         var tx = try self.fs.store.begin(io, .{ .pessimistic = true });
@@ -312,6 +419,12 @@ pub const Reconciler = struct {
         const b = b_opt.?;
 
         if (b.backend_id != be.config.backend_id) return;
+        // Only reconcile against the exact native object that backs this inode (prevents
+        // an O(1)-renamed S3 object or CoW backing key at `rel_path` from cross-contaminating
+        // a newly created file whose physical_key is `.dgfs-obj-<ino>`!).
+        if (!std.mem.eql(u8, b.physical_key, rel_path)) return;
+        // Skip files actively open for fast-path local I/O on this client.
+        if (self.fs.isOpen(io, existing.ino)) return;
 
         const etag_changed = nstat.etag().len > 0 and b.etag.len > 0 and !std.mem.eql(u8, nstat.etag(), b.etag);
         const size_changed = nstat.size != b.backend_size;
@@ -319,7 +432,7 @@ pub const Reconciler = struct {
         if (!etag_changed and !size_changed and !mtime_changed) return;
 
         const is_dirty = (b.flags & keyspace.BINDING_FLAG_DIRTY_OVERLAY) != 0;
-        const now: i64 = @intCast(clock.realtimeCoarseS() * @as(u64, std.time.ns_per_s));
+        const now: i64 = clock.realtimeCoarseNs();
 
         if (!is_dirty) {
             // Clean inode modified externally -> adopt fresh native size/mtime/ETag & invalidate caches!
@@ -355,6 +468,7 @@ pub const Reconciler = struct {
 
             rep.updated += 1;
             stats.external_invalidated.inc();
+            self.fs.invalidateOpenFile(io, existing.ino);
             if (self.inval_fn) |cb| cb(self.inval_ctx.?, existing.ino);
             return;
         }
@@ -537,6 +651,484 @@ test "Reconciler: external create ingest, clean modify invalidation, external de
     const r3 = try rec.scanAll(io, null);
     try testing.expectEqual(@as(u64, 1), r3.deleted);
     try testing.expectError(error.FileNotFound, fs.resolvePath(io, "/dual/from-external.txt"));
+}
+
+const mat_mod = @import("materializer.zig");
+
+test "CoW regression: moving CoW original across backends (/local -> /nfs) or same backend preserves clone across Materializer + Reconciler" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+
+    var tmp_local = testing.tmpDir(.{});
+    defer tmp_local.cleanup();
+    var tmp_nfs = testing.tmpDir(.{});
+    defer tmp_nfs.cleanup();
+    const local_root = try tmp_local.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(local_root);
+    const nfs_root = try tmp_nfs.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(nfs_root);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x52));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+    try cp.initCluster(io, kp, &.{}, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "local",
+        .mount_prefix = "/local",
+        .target = local_root,
+    }, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 2,
+        .kind = .mounted,
+        .name = "nfs",
+        .mount_prefix = "/nfs",
+        .target = nfs_root,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+
+    var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x9999, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb1 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
+    try fs.attachBackend(bes.items[0], mb1.backend());
+    const mb2 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[1].target);
+    try fs.attachBackend(bes.items[1], mb2.backend());
+
+    const d_loc = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
+    const d_nfs = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "nfs", 0o755);
+
+    // 1. Create /local/orig.txt and O(1) CoW clone -> /local/clone.txt
+    const orig = try fs.create(io, .{ .uid = 0, .gid = 0, .pid = 1 }, d_loc.ino, "orig.txt", 0o644, 0);
+    _ = try fs.write(io, orig.ino, 0, "important-cow-payload", false);
+    _ = try fs.cloneFile(io, .{ .uid = 0, .gid = 0, .pid = 1 }, orig.ino, d_loc.ino, "clone.txt");
+
+    // 2. Move original across backends: /local/orig.txt -> /nfs/orig.txt!
+    try fs.rename(io, d_loc.ino, "orig.txt", d_nfs.ino, "orig.txt", 0);
+
+    // 3. Run Materializer to physically migrate /nfs/orig.txt AND run Reconciler!
+    const Res = struct {
+        fs: *posix_fs.PosixFs,
+        fn find(p: *anyopaque, bid: u32) ?backend_mod.Backend {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            return s.fs.findBackendDriver(bid);
+        }
+        fn route(p: *anyopaque, path: []const u8) ?mat_mod.RouteTarget {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            const r = s.fs.routePath(path) orelse return null;
+            return .{ .backend_id = r.backend_id, .rel_path = r.rel_path };
+        }
+        fn rWal(_: *anyopaque, _: Io, _: u64, _: u64, _: []u8) errors.Error!usize {
+            return error.FileNotFound;
+        }
+    };
+    var res_ctx: Res = .{ .fs = fs };
+    var mat = mat_mod.Materializer.init(gpa, kv.metaStore(), 1, .{
+        .ctx = &res_ctx,
+        .findBackend = Res.find,
+        .routeLogicalPath = Res.route,
+        .readWal = Res.rWal,
+    }, null);
+    const mrep = try mat.materializeAll(io);
+    try testing.expectEqual(@as(u64, 1), mrep.cross_backend_moves);
+
+    const rec = Reconciler.init(gpa, fs);
+    const rrep = try rec.scanAll(io, null);
+    try testing.expectEqual(@as(u64, 0), rrep.deleted);
+    try testing.expectEqual(@as(u64, 0), rrep.ingested);
+
+    // 4. BOTH /nfs/orig.txt AND /local/clone.txt MUST survive with exact bytes,
+    //    AND /local/orig.txt must NOT be falsely re-ingested!
+    try testing.expectError(error.FileNotFound, fs.resolvePath(io, "/local/orig.txt"));
+    const moved_st = try fs.resolvePath(io, "/nfs/orig.txt");
+    const clone_st = try fs.resolvePath(io, "/local/clone.txt");
+    var buf: [64]u8 = undefined;
+    const n_m = try fs.read(io, moved_st.ino, 0, &buf);
+    try testing.expectEqualStrings("important-cow-payload", buf[0..n_m]);
+    const n_c = try fs.read(io, clone_st.ino, 0, &buf);
+    try testing.expectEqualStrings("important-cow-payload", buf[0..n_c]);
+
+    // 5. Creating a brand-new /local/orig.txt must NOT clobber /local/clone.txt!
+    const fresh = try fs.create(io, .{ .uid = 0, .gid = 0, .pid = 1 }, d_loc.ino, "orig.txt", 0o644, 0);
+    _ = try fs.write(io, fresh.ino, 0, "brand-new-orig", false);
+    const n_c2 = try fs.read(io, clone_st.ino, 0, &buf);
+    try testing.expectEqualStrings("important-cow-payload", buf[0..n_c2]);
+    const n_f = try fs.read(io, fresh.ino, 0, &buf);
+    try testing.expectEqualStrings("brand-new-orig", buf[0..n_f]);
+
+    // 6. Unlinking /local/clone.txt drops CoW refcount to 0 and reaps old native "orig.txt"!
+    try fs.unlink(io, d_loc.ino, "clone.txt");
+    try testing.expectError(error.FileNotFound, tmp_local.dir.statFile(io, "orig.txt", .{}));
+}
+
+test "Reconciler initial mount permissions: POSIX backend inherits real mode/uid/gid; S3 defaults fail-closed root:root 0700/0600 and honors x-amz-meta-dgfs-*" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s3_mod = @import("../backend/s3.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    // Pre-populate backing POSIX dir with non-default modes (root 0750, subdir 0700, file 0640)
+    var root_z: [linux.PATH_MAX]u8 = undefined;
+    @memcpy(root_z[0..root_abs.len], root_abs);
+    root_z[root_abs.len] = 0;
+    _ = linux.fchmodat(linux.AT.FDCWD, @ptrCast(&root_z), 0o750);
+    try tmp.dir.createDirPath(io, "privdir");
+    const sub_abs = try std.fmt.allocPrint(gpa, "{s}/privdir", .{root_abs});
+    defer gpa.free(sub_abs);
+    var sub_z: [linux.PATH_MAX]u8 = undefined;
+    @memcpy(sub_z[0..sub_abs.len], sub_abs);
+    sub_z[sub_abs.len] = 0;
+    _ = linux.fchmodat(linux.AT.FDCWD, @ptrCast(&sub_z), 0o700);
+    try tmp.dir.writeFile(io, .{ .sub_path = "privdir/secret.txt", .data = "ok" });
+    const f_abs = try std.fmt.allocPrint(gpa, "{s}/privdir/secret.txt", .{root_abs});
+    defer gpa.free(f_abs);
+    var f_z: [linux.PATH_MAX]u8 = undefined;
+    @memcpy(f_z[0..f_abs.len], f_abs);
+    f_z[f_abs.len] = 0;
+    _ = linux.fchmodat(linux.AT.FDCWD, @ptrCast(&f_z), 0o640);
+
+    // Mock S3 loopback server serving 1 untagged object + 1 tagged object (with SUID bit to verify strip!)
+    const bind_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+
+    const MiniPermS3 = struct {
+        srv: *Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            var n_req: usize = 0;
+            while (n_req < 6 and !self.stop.load(.acquire)) : (n_req += 1) {
+                const conn = self.srv.accept(testing.io) catch return;
+                defer conn.close(testing.io);
+                var buf: [4096]u8 = undefined;
+                var iov = [_][]u8{&buf};
+                const n = conn.read(testing.io, &iov) catch continue;
+                if (n == 0) continue;
+                const req = buf[0..n];
+                var wbuf: [4096]u8 = undefined;
+                var sw = conn.writer(testing.io, &wbuf);
+                if (std.mem.startsWith(u8, req, "GET /perm-bkt?")) {
+                    const xml = "<ListBucketResult><Contents><Key>untagged.bin</Key></Contents><Contents><Key>tagged.bin</Key></Contents></ListBucketResult>";
+                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ xml.len, xml }) catch {};
+                } else if (std.mem.startsWith(u8, req, "HEAD /perm-bkt/untagged.bin")) {
+                    sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"u1\"\r\n\r\n") catch {};
+                } else if (std.mem.startsWith(u8, req, "HEAD /perm-bkt/tagged.bin")) {
+                    // Includes S_ISUID (4755) to verify SUID/SGID strip on untrusted external ingest!
+                    sw.interface.writeAll(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nETag: \"t1\"\r\n" ++
+                            "x-amz-meta-dgfs-mode: 4755\r\n" ++
+                            "x-amz-meta-dgfs-uid: 1001\r\n" ++
+                            "x-amz-meta-dgfs-gid: 1002\r\n\r\n",
+                    ) catch {};
+                } else {
+                    sw.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") catch {};
+                }
+                sw.interface.flush() catch {};
+            }
+        }
+    };
+    var mini: MiniPermS3 = .{ .srv = &srv };
+    const th = try std.Thread.spawn(.{}, MiniPermS3.run, .{&mini});
+    defer {
+        mini.stop.store(true, .release);
+        if (Io.net.IpAddress.parseIp4("127.0.0.1", port)) |a| {
+            if (a.connect(io, .{ .mode = .stream, .protocol = .tcp })) |c| c.close(io) else |_| {}
+        } else |_| {}
+        th.join();
+    }
+
+    const now: i64 = 1_700_000_000_000_000_000;
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const admin_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x73));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, admin_kp.public_key.toBytes());
+    try cp.initCluster(io, admin_kp, &.{}, now);
+
+    const s3_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/perm-bkt", .{port});
+    defer gpa.free(s3_url);
+    try cp.addBackend(io, admin_kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "loc",
+        .mount_prefix = "/loc",
+        .target = root_abs,
+    }, now);
+    try cp.addBackend(io, admin_kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 2,
+        .kind = .s3,
+        .name = "obj",
+        .mount_prefix = "/obj",
+        .target = s3_url,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+    var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x9999, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+
+    const mb = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
+    try fs.attachBackend(bes.items[0], mb.backend());
+    const creds = try s3_mod.Credentials.fromLiteral(gpa, "ak", "sk");
+    const s3 = try s3_mod.S3Backend.open(gpa, bes.items[1].target, creds);
+    try fs.attachBackend(bes.items[1], s3.backend());
+
+    const rec = Reconciler.init(gpa, fs);
+    _ = try rec.scanAll(io, null);
+
+    // 1. POSIX MountedBackend inherited real backing modes for root, subdir, and file!
+    const st_loc = try fs.resolvePath(io, "/loc");
+    try testing.expectEqual(@as(u32, 0o750), st_loc.rec.mode & 0o7777);
+    const st_sub = try fs.resolvePath(io, "/loc/privdir");
+    try testing.expectEqual(@as(u32, 0o700), st_sub.rec.mode & 0o7777);
+    const st_f = try fs.resolvePath(io, "/loc/privdir/secret.txt");
+    try testing.expectEqual(@as(u32, 0o640), st_f.rec.mode & 0o7777);
+
+    // 2. S3 mount root & untagged object default fail-closed to root:root 0700 / 0600!
+    const st_obj = try fs.resolvePath(io, "/obj");
+    try testing.expectEqual(@as(u32, 0o700), st_obj.rec.mode & 0o7777);
+    try testing.expectEqual(@as(u32, 0), st_obj.rec.uid);
+    try testing.expectEqual(@as(u32, 0), st_obj.rec.gid);
+
+    const st_un = try fs.resolvePath(io, "/obj/untagged.bin");
+    try testing.expectEqual(@as(u32, 0o600), st_un.rec.mode & 0o7777);
+    try testing.expectEqual(@as(u32, 0), st_un.rec.uid);
+    try testing.expectEqual(@as(u32, 0), st_un.rec.gid);
+
+    // 3. Tagged S3 object honors x-amz-meta-dgfs-{mode,uid,gid} AND strips S_ISUID|S_ISGID!
+    const st_tag = try fs.resolvePath(io, "/obj/tagged.bin");
+    try testing.expectEqual(@as(u32, 0o755), st_tag.rec.mode & 0o7777);
+    try testing.expectEqual(@as(u32, 1001), st_tag.rec.uid);
+    try testing.expectEqual(@as(u32, 1002), st_tag.rec.gid);
+}
+
+test "Reconciler: startup/periodic scan MUST NOT clobber explicit utimensat mtimes after dgfs write, while still detecting true external writes (generic/634)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const admin_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x63));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, admin_kp.public_key.toBytes());
+    try cp.initCluster(io, admin_kp, &.{}, now);
+    try cp.addBackend(io, admin_kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "loc634",
+        .mount_prefix = "/",
+        .target = root_abs,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+    var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x0634, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
+    try fs.attachBackend(bes.items[0], mb.backend());
+
+    const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+    const f_past = try fs.createAndOpen(io, ctx, keyspace.ROOT_INO, "t_past", 0o100644, 0);
+    _ = try fs.write(io, f_past.ino, 0, "hello past\n", false);
+    try fs.release(io, f_past.ino);
+
+    const f_fut = try fs.createAndOpen(io, ctx, keyspace.ROOT_INO, "t_future", 0o100644, 0);
+    _ = try fs.write(io, f_fut.ino, 0, "hello future\n", false);
+    try fs.release(io, f_fut.ino);
+
+    const past_ns: i64 = -2_147_483_648 * @as(i64, std.time.ns_per_s);
+    const future_ns: i64 = 7_956_915_742 * @as(i64, std.time.ns_per_s);
+    _ = try fs.setattr(io, f_past.ino, .{ .valid = posix_fs.FATTR_MTIME, .mtime_ns = past_ns });
+    _ = try fs.setattr(io, f_fut.ino, .{ .valid = posix_fs.FATTR_MTIME, .mtime_ns = future_ns });
+
+    // Simulate remount / background reconciler scan: ZERO false updates, explicit mtimes preserved!
+    const rec = Reconciler.init(gpa, fs);
+    const rep1 = try rec.scanAll(io, null);
+    try testing.expectEqual(@as(u64, 0), rep1.updated);
+    try testing.expectEqual(past_ns, (try fs.getattr(io, f_past.ino)).rec.mtime_ns);
+    try testing.expectEqual(future_ns, (try fs.getattr(io, f_fut.ino)).rec.mtime_ns);
+
+    // True out-of-band external write directly on backing filesystem MUST still be detected!
+    {
+        var ext_f = try tmp.dir.openFile(io, "t_past", .{ .mode = .read_write });
+        defer ext_f.close(io);
+        try ext_f.writePositionalAll(io, "externally modified payload!", 0);
+    }
+    const rep2 = try rec.scanAll(io, null);
+    try testing.expectEqual(@as(u64, 1), rep2.updated);
+    try testing.expectEqual(@as(u64, "externally modified payload!".len), (try fs.getattr(io, f_past.ino)).rec.size);
+    try testing.expectEqual(future_ns, (try fs.getattr(io, f_fut.ino)).rec.mtime_ns);
+}
+
+test "Reconciler S3 O(1) rename safety: renamed S3 dir/file neither resurrects phantom old dir nor cross-contaminates recreated file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+
+    const S3FlatStub = struct {
+        inner: backend_mod.Backend,
+        fn caps(_: *anyopaque) backend_mod.BackendCaps {
+            return .{
+                .kind = .s3,
+                .mount_class = .object_s3,
+                .supports_random_write = false,
+                .supports_punch_hole = false,
+                .supports_local_inotify = false,
+                .is_remote = true,
+                .has_native_posix_perms = false,
+            };
+        }
+        fn statNative(ptr: *anyopaque, i: Io, rel: []const u8) errors.Error!backend_mod.NativeStat {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const st = try s.inner.statNative(i, rel);
+            if (st.is_dir) return error.FileNotFound;
+            return st;
+        }
+        fn listDir(ptr: *anyopaque, i: Io, a: Allocator, rel: []const u8) errors.Error!backend_mod.ListDirResult {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.listDir(i, a, rel);
+        }
+        fn readRange(ptr: *anyopaque, i: Io, rel: []const u8, off: u64, dst: []u8) errors.Error!usize {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.readRange(i, rel, off, dst);
+        }
+        fn writeRange(ptr: *anyopaque, i: Io, rel: []const u8, off: u64, src: []const u8) errors.Error!usize {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.writeRange(i, rel, off, src);
+        }
+        fn createNative(ptr: *anyopaque, i: Io, rel: []const u8, mode: u32) errors.Error!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.createNative(i, rel, mode);
+        }
+        fn truncateNative(ptr: *anyopaque, i: Io, rel: []const u8, size: u64) errors.Error!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.truncateNative(i, rel, size);
+        }
+        fn fsyncNative(_: *anyopaque, _: Io, _: []const u8) errors.Error!void {}
+        fn punchHoleNative(_: *anyopaque, _: Io, _: []const u8, _: u64, _: u64) errors.Error!void {
+            return error.NotSupported;
+        }
+        fn unlinkNative(ptr: *anyopaque, i: Io, rel: []const u8) errors.Error!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.inner.unlinkNative(i, rel);
+        }
+        fn mkdirNative(_: *anyopaque, _: Io, _: []const u8, _: u32) errors.Error!void {}
+        fn rmdirNative(_: *anyopaque, _: Io, _: []const u8) errors.Error!void {}
+        fn renameNative(ptr: *anyopaque, i: Io, o: []const u8, n: []const u8) errors.Error!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const st = try s.inner.statNative(i, o);
+            if (st.is_dir) return error.FileNotFound;
+            return s.inner.renameNative(i, o, n);
+        }
+        fn deinit(ptr: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.inner.deinit();
+        }
+        const vt: backend_mod.Backend.VTable = .{
+            .capabilities = caps,
+            .readRange = readRange,
+            .writeRange = writeRange,
+            .statNative = statNative,
+            .createNative = createNative,
+            .mkdirNative = mkdirNative,
+            .unlinkNative = unlinkNative,
+            .rmdirNative = rmdirNative,
+            .renameNative = renameNative,
+            .truncateNative = truncateNative,
+            .fsyncNative = fsyncNative,
+            .punchHoleNative = punchHoleNative,
+            .listDir = listDir,
+            .deinit = deinit,
+        };
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const admin_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x76));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, admin_kp.public_key.toBytes());
+    try cp.initCluster(io, admin_kp, &.{}, now);
+    try cp.addBackend(io, admin_kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .s3,
+        .name = "s3-rec",
+        .mount_prefix = "/obj",
+        .target = "http://127.0.0.1:9000/bkt",
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+    var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x0076, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
+    var stub: S3FlatStub = .{ .inner = mb.backend() };
+    try fs.attachBackend(bes.items[0], .{ .ptr = &stub, .vtable = &S3FlatStub.vt });
+
+    const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+    const obj = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "obj", 0o755);
+
+    // 1. Rename S3 dir /obj/olddir -> /obj/newdir (S3 key stays "olddir/item").
+    const olddir = try fs.mkdir(io, ctx, obj.ino, "olddir", 0o755);
+    const item = try fs.create(io, ctx, olddir.ino, "item", 0o100644, 0);
+    _ = try fs.write(io, item.ino, 0, "moved-item-v1", false);
+    try fs.rename(io, obj.ino, "olddir", obj.ino, "newdir", 0);
+
+    // 2. Rename S3 file /obj/f -> /obj/g, then recreate /obj/f with different size!
+    const f1 = try fs.create(io, ctx, obj.ino, "f", 0o100644, 0);
+    _ = try fs.write(io, f1.ino, 0, "old-f-short", false);
+    try fs.rename(io, obj.ino, "f", obj.ino, "g", 0);
+    const f2 = try fs.create(io, ctx, obj.ino, "f", 0o100644, 0);
+    _ = try fs.write(io, f2.ino, 0, "brand-new-f-with-longer-payload", false);
+
+    // 3. Reconciler scan MUST NOT resurrect phantom /obj/olddir, delete /obj/newdir/item,
+    //    or clobber /obj/f with old-f-short's size!
+    const rec = Reconciler.init(gpa, fs);
+    const rep = try rec.scanAll(io, null);
+    try testing.expectEqual(@as(u64, 0), rep.ingested);
+    try testing.expectEqual(@as(u64, 0), rep.deleted);
+    try testing.expectEqual(@as(u64, 0), rep.updated);
+    try testing.expectError(error.FileNotFound, fs.resolvePath(io, "/obj/olddir"));
+
+    var buf: [64]u8 = undefined;
+    const st_new = try fs.resolvePath(io, "/obj/newdir/item");
+    const n1 = try fs.read(io, st_new.ino, 0, &buf);
+    try testing.expectEqualStrings("moved-item-v1", buf[0..n1]);
+    const st_f2 = try fs.resolvePath(io, "/obj/f");
+    const n2 = try fs.read(io, st_f2.ino, 0, &buf);
+    try testing.expectEqualStrings("brand-new-f-with-longer-payload", buf[0..n2]);
+    const st_g = try fs.resolvePath(io, "/obj/g");
+    const n3 = try fs.read(io, st_g.ino, 0, &buf);
+    try testing.expectEqualStrings("old-f-short", buf[0..n3]);
+
+    // 4. True external S3 object placed under a NEW virtual prefix STILL ingests cleanly!
+    try tmp.dir.createDirPath(io, "extdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/extfile.bin", .data = "from-s3-external" });
+    const rep2 = try rec.scanAll(io, null);
+    try testing.expect(rep2.ingested >= 2);
+    const st_ext = try fs.resolvePath(io, "/obj/extdir/extfile.bin");
+    const n4 = try fs.read(io, st_ext.ino, 0, &buf);
+    try testing.expectEqualStrings("from-s3-external", buf[0..n4]);
 }
 
 test {

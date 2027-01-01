@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# mkfs.fuse.dgfs [-f] <dev> — initialize a fresh TiKV namespace backed by
+# `BACKEND=local|nfs|s3` (configured in /run/dgfs-fstests.env).
+set -euo pipefail
+
+ENV_FILE="${DGFS_FSTESTS_ENV:-/run/dgfs-fstests.env}"
+[ -f "$ENV_FILE" ] || { echo "mkfs.fuse.dgfs: missing $ENV_FILE" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+DEV=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *) DEV="$arg" ;;
+    esac
+done
+[ -n "$DEV" ] || { echo "mkfs.fuse.dgfs: missing device" >&2; exit 1; }
+
+if [ "$DEV" = "${TEST_LOOP:-}" ]; then
+    SET_NAME="test"
+elif [ "$DEV" = "${SCRATCH_LOOP:-}" ]; then
+    SET_NAME="scratch"
+else
+    SET_NAME="$(basename "$DEV")"
+fi
+SET_DIR="$WORK_DIR/sets/$SET_NAME"
+
+for pf in "$SET_DIR"/pid*; do
+    [ -f "$pf" ] || continue
+    OLD_PID=$(cat "$pf" 2>/dev/null || true)
+    if [ -n "$OLD_PID" ]; then kill -TERM "$OLD_PID" 2>/dev/null || true; sleep 0.1; kill -KILL "$OLD_PID" 2>/dev/null || true; fi
+done
+
+rm -rf "$SET_DIR"
+mkdir -p "$SET_DIR/data" "$SET_DIR/wal" "$SET_DIR/keys"
+
+NS_ID=$(flock "$WORK_DIR/ns.lock" bash -c "n=\$(cat '$WORK_DIR/ns.seq'); n=\$((n + 1)); echo \$n > '$WORK_DIR/ns.seq'; echo \$n")
+
+ADMIN_PUB=$("$DGFS_BIN" keygen --out "$SET_DIR/keys/admin.key" | awk '/Public key:/ {print $3}')
+C1_PUB=$("$DGFS_BIN" keygen --out "$SET_DIR/keys/client1.key" | awk '/Public key:/ {print $3}')
+
+"$DGFS_BIN" init --pd "$PD_ADDR" --ns "$NS_ID" --admin-key "$SET_DIR/keys/admin.key" >/dev/null
+"$DGFS_BIN" rbac grant --pd "$PD_ADDR" --ns "$NS_ID" --admin-key "$SET_DIR/keys/admin.key" \
+    --id 100 --name fstests --role client-rw --pubkey "$C1_PUB" >/dev/null
+
+case "${BACKEND:-local}" in
+    local)
+        "$DGFS_BIN" backend add --pd "$PD_ADDR" --ns "$NS_ID" --admin-key "$SET_DIR/keys/admin.key" \
+            --id 1 --name "xfstests-local-$SET_NAME" --kind mounted --prefix / --target "$SET_DIR/data" >/dev/null
+        ;;
+    nfs)
+        rm -rf "$NFS_MNT/xfs-${SET_NAME}-"* 2>/dev/null || true
+        NFS_SUB="$NFS_MNT/xfs-${SET_NAME}-${NS_ID}"
+        rm -rf "$NFS_SUB" && mkdir -p "$NFS_SUB" && chmod 0777 "$NFS_SUB"
+        "$DGFS_BIN" backend add --pd "$PD_ADDR" --ns "$NS_ID" --admin-key "$SET_DIR/keys/admin.key" \
+            --id 1 --name "xfstests-nfs-$SET_NAME" --kind mounted --prefix / --target "$NFS_SUB" >/dev/null
+        ;;
+    s3)
+        S3_EP="${S3_URL%/*}"
+        S3_BUCKET="dgfs-xfs-b-${SET_NAME}"
+        S3_TARGET="${S3_EP}/${S3_BUCKET}"
+        AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin AWS_DEFAULT_REGION=us-east-1 \
+            "${AWS_BIN:-aws}" --endpoint-url "$S3_EP" s3 mb "s3://${S3_BUCKET}" >/dev/null 2>&1 || true
+        AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin AWS_DEFAULT_REGION=us-east-1 \
+            "${AWS_BIN:-aws}" --endpoint-url "$S3_EP" s3 rm --recursive "s3://${S3_BUCKET}" >/dev/null 2>&1 || true
+        printf 'rustfsadmin:rustfsadmin\n' > "$SET_DIR/keys/s3.cred"
+        chmod 0600 "$SET_DIR/keys/s3.cred"
+        "$DGFS_BIN" backend add --pd "$PD_ADDR" --ns "$NS_ID" --admin-key "$SET_DIR/keys/admin.key" \
+            --id 1 --name "xfstests-s3-$SET_NAME" --kind s3 --prefix / --target "$S3_TARGET" --cred "$SET_DIR/keys/s3.cred" >/dev/null
+        ;;
+    *)
+        echo "mkfs.fuse.dgfs: unsupported BACKEND='${BACKEND:-}'" >&2
+        exit 1
+        ;;
+esac
+
+cat > "$SET_DIR/meta.env" <<META
+PD_ADDR=$PD_ADDR
+NS_ID=$NS_ID
+ADMIN_PUB=$ADMIN_PUB
+SET_DIR=$SET_DIR
+DEV=$DEV
+META

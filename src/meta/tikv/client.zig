@@ -26,7 +26,17 @@ const region_cache = @import("region_cache.zig");
 const tso = @import("tso.zig");
 
 const MAX_RETRIES: usize = 16;
+const MAX_LOCK_ROUNDS: usize = 64;
+const LOCK_WAIT_BUDGET_MS: u64 = 35_000;
 const DEFAULT_LOCK_TTL_MS: u64 = 3000;
+const PESSIMISTIC_LOCK_TTL_MS: u64 = 30_000;
+/// Official TiKV batch caps (matching client-go): keep every KvPrewrite / KvCommit /
+/// KvBatchRollback / KvPessimisticLock RPC well below TiKV's 8 MiB raft-entry-max-size!
+const MAX_ONE_PC_KEYS: usize = 64;
+const MAX_ONE_PC_BYTES: usize = 64 * 1024;
+const MAX_ASYNC_COMMIT_KEYS: usize = 256;
+const MAX_BATCH_KEYS: usize = 512;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
 
 const StagedOp = union(enum) {
     put: []u8,
@@ -36,6 +46,13 @@ const StagedOp = union(enum) {
 const StagedEntry = struct {
     key: []u8,
     op: StagedOp,
+
+    fn wireBytes(self: StagedEntry) usize {
+        return self.key.len + 16 + switch (self.op) {
+            .put => |v| v.len,
+            .delete => 0,
+        };
+    }
 
     fn deinit(self: StagedEntry, gpa: Allocator) void {
         gpa.free(self.key);
@@ -144,6 +161,7 @@ pub const TiKvStore = struct {
     const vtable: store_mod.MetaStore.VTable = .{
         .beginTx = beginTx,
         .get = get,
+        .batchGet = batchGet,
         .scan = scan,
         .put = put,
         .delete = delete,
@@ -192,16 +210,36 @@ pub const TiKvStore = struct {
     }
 
     fn callGrpc(self: *TiKvStore, io: Io, addr: []const u8, path: []const u8, req_bytes: []const u8) errors.Error![]u8 {
-        var attempt: usize = 0;
-        while (attempt < 2) : (attempt += 1) {
-            const conn = try self.getOrConnect(io, addr);
+        var attempt: u32 = 0;
+        while (attempt < 8) : (attempt += 1) {
+            const conn = self.getOrConnect(io, addr) catch |e| {
+                if (attempt + 1 < 8) {
+                    const ms: i64 = @min(500, 25 * (@as(i64, 1) << @min(attempt, 4)));
+                    io.sleep(Io.Duration.fromMilliseconds(ms), .awake) catch {};
+                    continue;
+                }
+                return e;
+            };
             const res = conn.unaryCall(io, self.gpa, path, req_bytes) catch |e| {
                 self.evictConn(io, addr);
-                if (attempt == 0) continue;
+                if (attempt + 1 < 8) {
+                    const ms: i64 = @min(500, 25 * (@as(i64, 1) << @min(attempt, 4)));
+                    io.sleep(Io.Duration.fromMilliseconds(ms), .awake) catch {};
+                    continue;
+                }
                 return mapH2Error(e);
             };
             if (res.grpc_status != 0) {
+                const st = res.grpc_status;
                 res.deinit(self.gpa);
+                // Retry transient gRPC status (4=DEADLINE_EXCEEDED, 8=RESOURCE_EXHAUSTED,
+                // 10=ABORTED, 14=UNAVAILABLE — e.g. PD/TiKV leader election!).
+                if ((st == 4 or st == 8 or st == 10 or st == 14) and attempt + 1 < 8) {
+                    self.evictConn(io, addr);
+                    const ms: i64 = @min(500, 50 * (@as(i64, 1) << @min(attempt, 3)));
+                    io.sleep(Io.Duration.fromMilliseconds(ms), .awake) catch {};
+                    continue;
+                }
                 return error.BackendTemporarilyUnavailable;
             }
             return res.payload;
@@ -227,14 +265,23 @@ pub const TiKvStore = struct {
         }).encode(self.gpa) catch return error.OutOfMemory;
         defer self.gpa.free(req);
 
-        const resp_bytes = try self.callGrpc(io, self.pd_addr, "/pdpb.PD/Tso", req);
-        defer self.gpa.free(resp_bytes);
-        const resp = proto.TsoResponse.decode(resp_bytes) catch return error.WireMalformed;
-        if (resp.header.has_error or resp.count == 0) return error.BackendTemporarilyUnavailable;
-        return .{
-            .physical = resp.timestamp.physical,
-            .last_logical = resp.timestamp.logical,
-        };
+        var attempt: u32 = 0;
+        while (attempt < 8) : (attempt += 1) {
+            const resp_bytes = try self.callGrpc(io, self.pd_addr, "/pdpb.PD/Tso", req);
+            defer self.gpa.free(resp_bytes);
+            const resp = proto.TsoResponse.decode(resp_bytes) catch return error.WireMalformed;
+            if (!resp.header.has_error and resp.count > 0) {
+                return .{
+                    .physical = resp.timestamp.physical,
+                    .last_logical = resp.timestamp.logical,
+                };
+            }
+            if (attempt + 1 < 8) {
+                const ms: i64 = @min(500, 50 * (@as(i64, 1) << @min(attempt, 3)));
+                io.sleep(Io.Duration.fromMilliseconds(ms), .awake) catch {};
+            }
+        }
+        return error.BackendTemporarilyUnavailable;
     }
 
     fn resolveStoreAddr(self: *TiKvStore, io: Io, store_id: u64) errors.Error![]u8 {
@@ -316,6 +363,8 @@ pub const TiKvStore = struct {
     }
 
     fn handleRegionError(self: *TiKvStore, io: Io, region_id: u64, re: proto.RegionError) errors.Error!void {
+        if (re.kind == .disk_full) return error.NoSpaceLeft;
+        if (re.kind == .raft_entry_too_large) return error.ValueTooLarge;
         store_mod.stats.tikv_region_retries.inc();
         self.regions.invalidate(io, region_id) catch return error.OutOfMemory;
         if (re.kind == .server_is_busy and re.backoff_ms > 0) {
@@ -326,52 +375,75 @@ pub const TiKvStore = struct {
 
     /// Resolve a blocking TiKV lock via `KvCheckTxnStatus` on its primary key
     /// followed by `KvResolveLock` on the locked key's Region.
+    /// Waits with bounded backoff up to `LOCK_WAIT_BUDGET_MS` (covering full 30s
+    /// pessimistic TTLs from SIGKILL'd peers) instead of aborting early with a
+    /// misleading `RegionEpochMismatch`!
     fn resolveLock(self: *TiKvStore, io: Io, lock: proto.LockInfo, caller_start_ts: u64) errors.Error!void {
         store_mod.stats.tikv_lock_resolutions.inc();
-        const current_ts = try self.tso_batcher.getTs(io);
 
-        // 1. CheckTxnStatus on primary lock's Region.
+        // 1. CheckTxnStatus on primary lock's Region (waiting cleanly if TTL is still
+        //    live, and forcing sync fallback once an async-commit lock's TTL expires).
         var commit_ver: u64 = 0;
-        var ttl: u64 = 0;
-        var attempt: usize = 0;
-        while (attempt < MAX_RETRIES) : (attempt += 1) {
-            const preg = try self.locateRegion(io, lock.primary_lock);
-            defer preg.deinit(self.gpa);
+        var waited_ms: u64 = 0;
+        var backoff_ms: u64 = 10;
+        while (true) {
+            const current_ts = try self.tso_batcher.getTs(io);
+            var ttl: u64 = 0;
+            var force_sync = false;
+            var attempt: usize = 0;
+            while (attempt < MAX_RETRIES) : (attempt += 1) {
+                const preg = try self.locateRegion(io, lock.primary_lock);
+                defer preg.deinit(self.gpa);
 
-            const req = (proto.CheckTxnStatusRequest{
-                .context = preg.context(),
-                .primary_key = lock.primary_lock,
-                .lock_ts = lock.lock_version,
-                .caller_start_ts = caller_start_ts,
-                .current_ts = current_ts,
-                .rollback_if_not_exist = true,
-            }).encode(self.gpa) catch return error.OutOfMemory;
-            defer self.gpa.free(req);
+                const req = (proto.CheckTxnStatusRequest{
+                    .context = preg.context(),
+                    .primary_key = lock.primary_lock,
+                    .lock_ts = lock.lock_version,
+                    .caller_start_ts = caller_start_ts,
+                    .current_ts = current_ts,
+                    .rollback_if_not_exist = true,
+                    .force_sync_commit = force_sync,
+                }).encode(self.gpa) catch return error.OutOfMemory;
+                defer self.gpa.free(req);
 
-            const rb = try self.callGrpc(io, preg.store_addr, "/tikvpb.Tikv/KvCheckTxnStatus", req);
-            defer self.gpa.free(rb);
-            const resp = proto.CheckTxnStatusResponse.decode(rb) catch return error.WireMalformed;
-            if (resp.region_error) |re| {
-                if (re.kind != .none) {
-                    try self.handleRegionError(io, preg.id, re);
-                    continue;
+                const rb = try self.callGrpc(io, preg.store_addr, "/tikvpb.Tikv/KvCheckTxnStatus", req);
+                defer self.gpa.free(rb);
+                const resp = proto.CheckTxnStatusResponse.decode(rb) catch return error.WireMalformed;
+                if (resp.region_error) |re| {
+                    if (re.kind != .none) {
+                        try self.handleRegionError(io, preg.id, re);
+                        continue;
+                    }
                 }
+                ttl = resp.lock_ttl;
+                commit_ver = resp.commit_version;
+                if (ttl > 0 and !force_sync) {
+                    const lock_phys_ms = lock.lock_version >> 18;
+                    const now_phys_ms = current_ts >> 18;
+                    if (now_phys_ms > lock_phys_ms +| ttl) {
+                        // Expired async-commit lock from a crashed/stopped client: force sync fallback!
+                        force_sync = true;
+                        continue;
+                    }
+                }
+                break;
             }
-            ttl = resp.lock_ttl;
-            commit_ver = resp.commit_version;
-            break;
-        }
-        if (attempt >= MAX_RETRIES) return error.RegionEpochMismatch;
+            if (attempt >= MAX_RETRIES) return error.RegionEpochMismatch;
 
-        // If lock TTL is still alive, wait briefly and let caller retry.
-        if (ttl > 0) {
-            io.sleep(Io.Duration.fromMilliseconds(@intCast(@min(ttl, 20))), .awake) catch {};
-            return;
+            if (ttl > 0) {
+                if (waited_ms >= LOCK_WAIT_BUDGET_MS) return error.KeyIsLocked;
+                const sleep_ms = @max(@as(u64, 1), @min(ttl, @min(backoff_ms, LOCK_WAIT_BUDGET_MS - waited_ms)));
+                io.sleep(Io.Duration.fromMilliseconds(@intCast(sleep_ms)), .awake) catch {};
+                waited_ms += sleep_ms;
+                backoff_ms = @min(backoff_ms * 2, 200);
+                continue;
+            }
+            break;
         }
 
         // 2. ResolveLock on the locked key's Region (`commit_ver == 0` rolls back,
         //    `commit_ver > 0` commits).
-        attempt = 0;
+        var attempt: usize = 0;
         while (attempt < MAX_RETRIES) : (attempt += 1) {
             const kreg = try self.locateRegion(io, lock.key);
             defer kreg.deinit(self.gpa);
@@ -426,7 +498,8 @@ pub const TiKvStore = struct {
         }
 
         var attempt: usize = 0;
-        while (attempt < MAX_RETRIES) : (attempt += 1) {
+        var lock_rounds: usize = 0;
+        while (attempt < MAX_RETRIES) {
             const reg = try self.locateRegion(io, key);
             defer reg.deinit(self.gpa);
 
@@ -443,11 +516,14 @@ pub const TiKvStore = struct {
             if (resp.region_error) |re| {
                 if (re.kind != .none) {
                     try self.handleRegionError(io, reg.id, re);
+                    attempt += 1;
                     continue;
                 }
             }
             if (resp.key_error) |ke| {
                 if (ke.locked) |lk| {
+                    if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                    lock_rounds += 1;
                     try self.resolveLock(io, lk, tx.start_ts);
                     continue;
                 }
@@ -457,6 +533,131 @@ pub const TiKvStore = struct {
             return gpa.dupe(u8, resp.value) catch return error.OutOfMemory;
         }
         return error.RegionEpochMismatch;
+    }
+
+    fn batchGet(ptr: *anyopaque, h: store_mod.MetaStore.TxHandle, io: Io, gpa: Allocator, keys: []const []const u8) errors.Error!store_mod.BatchGetResult {
+        const self = of(ptr);
+        const tx = txOf(h);
+        const vals = gpa.alloc(?[]u8, keys.len) catch return error.OutOfMemory;
+        @memset(vals, null);
+        errdefer {
+            for (vals) |v| if (v) |s| gpa.free(s);
+            gpa.free(vals);
+        }
+        if (keys.len == 0) return .{ .values = vals };
+
+        const resolved = self.gpa.alloc(bool, keys.len) catch return error.OutOfMemory;
+        defer self.gpa.free(resolved);
+        @memset(resolved, false);
+
+        // 1. Resolve staged read-your-own-writes locally first.
+        for (keys, 0..) |k, i| {
+            if (tx.findStaged(k)) |op| {
+                vals[i] = switch (op) {
+                    .put => |v| gpa.dupe(u8, v) catch return error.OutOfMemory,
+                    .delete => null,
+                };
+                resolved[i] = true;
+            }
+        }
+
+        // 2. Group remaining keys by TiKV Region and execute 1 KvBatchGet RPC per region!
+        var req_keys: std.ArrayList([]const u8) = .empty;
+        defer req_keys.deinit(self.gpa);
+        var req_idxs: std.ArrayList(usize) = .empty;
+        defer req_idxs.deinit(self.gpa);
+
+        while (true) {
+            var first_idx: ?usize = null;
+            for (resolved, 0..) |done, i| {
+                if (!done) {
+                    first_idx = i;
+                    break;
+                }
+            }
+            const start_i = first_idx orelse break;
+
+            var attempt: usize = 0;
+            var lock_rounds: usize = 0;
+            while (attempt < MAX_RETRIES) {
+                const reg = try self.locateRegion(io, keys[start_i]);
+                defer reg.deinit(self.gpa);
+
+                req_keys.clearRetainingCapacity();
+                req_idxs.clearRetainingCapacity();
+                for (start_i..keys.len) |i| {
+                    if (resolved[i]) continue;
+                    const k = keys[i];
+                    if (std.mem.order(u8, k, reg.start_key) != .lt and
+                        (reg.end_key.len == 0 or std.mem.order(u8, k, reg.end_key) == .lt))
+                    {
+                        req_keys.append(self.gpa, k) catch return error.OutOfMemory;
+                        req_idxs.append(self.gpa, i) catch return error.OutOfMemory;
+                        if (req_keys.items.len >= MAX_BATCH_KEYS) break;
+                    }
+                }
+
+                const req = (proto.BatchGetRequest{
+                    .context = reg.context(),
+                    .keys = req_keys.items,
+                    .version = tx.start_ts,
+                }).encode(self.gpa) catch return error.OutOfMemory;
+                defer self.gpa.free(req);
+
+                const rb = try self.callGrpc(io, reg.store_addr, "/tikvpb.Tikv/KvBatchGet", req);
+                defer self.gpa.free(rb);
+                var resp = proto.BatchGetResponse.decode(self.gpa, rb) catch return error.WireMalformed;
+                defer resp.deinit(self.gpa);
+
+                if (resp.region_error) |re| {
+                    if (re.kind != .none) {
+                        try self.handleRegionError(io, reg.id, re);
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                if (resp.key_error) |ke| {
+                    if (ke.locked) |lk| {
+                        if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                        lock_rounds += 1;
+                        try self.resolveLock(io, lk, tx.start_ts);
+                        continue;
+                    }
+                    if (!ke.isEmpty()) return mapKeyError(ke);
+                }
+
+                var resolved_any_lock = false;
+                for (resp.pairs.items) |p| {
+                    if (p.err) |ke| {
+                        if (ke.locked) |lk| {
+                            try self.resolveLock(io, lk, tx.start_ts);
+                            resolved_any_lock = true;
+                            continue;
+                        }
+                        if (!ke.isEmpty()) return mapKeyError(ke);
+                    }
+                }
+                if (resolved_any_lock) {
+                    if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                    lock_rounds += 1;
+                    continue;
+                }
+
+                for (resp.pairs.items) |p| {
+                    if (p.value.len == 0) continue;
+                    for (req_idxs.items) |orig_i| {
+                        if (std.mem.eql(u8, keys[orig_i], p.key)) {
+                            if (vals[orig_i]) |old| gpa.free(old);
+                            vals[orig_i] = gpa.dupe(u8, p.value) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+                for (req_idxs.items) |orig_i| resolved[orig_i] = true;
+                break;
+            }
+            if (attempt >= MAX_RETRIES) return error.RegionEpochMismatch;
+        }
+        return .{ .values = vals };
     }
 
     fn scan(ptr: *anyopaque, h: store_mod.MetaStore.TxHandle, io: Io, gpa: Allocator, start_key: []const u8, end_key: []const u8, limit: u32) errors.Error!store_mod.ScanResult {
@@ -479,10 +680,11 @@ pub const TiKvStore = struct {
             if (end_key.len > 0 and std.mem.order(u8, cursor, end_key) != .lt) break;
 
             var attempt: usize = 0;
+            var lock_rounds: usize = 0;
             var next_cursor: ?[]u8 = null;
             defer if (next_cursor) |nc| self.gpa.free(nc);
 
-            while (attempt < MAX_RETRIES) : (attempt += 1) {
+            while (attempt < MAX_RETRIES) {
                 const reg = try self.locateRegion(io, cursor);
                 defer reg.deinit(self.gpa);
 
@@ -512,29 +714,34 @@ pub const TiKvStore = struct {
                 if (resp.region_error) |re| {
                     if (re.kind != .none) {
                         try self.handleRegionError(io, reg.id, re);
+                        attempt += 1;
                         continue;
                     }
                 }
                 if (resp.key_error) |ke| {
                     if (ke.locked) |lk| {
+                        if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                        lock_rounds += 1;
                         try self.resolveLock(io, lk, tx.start_ts);
                         continue;
                     }
                     if (!ke.isEmpty()) return mapKeyError(ke);
                 }
 
-                var saw_lock: ?proto.LockInfo = null;
+                var resolved_any_lock = false;
                 for (resp.pairs.items) |p| {
                     if (p.err) |ke| {
                         if (ke.locked) |lk| {
-                            saw_lock = lk;
-                            break;
+                            try self.resolveLock(io, lk, tx.start_ts);
+                            resolved_any_lock = true;
+                            continue;
                         }
                         if (!ke.isEmpty()) return mapKeyError(ke);
                     }
                 }
-                if (saw_lock) |lk| {
-                    try self.resolveLock(io, lk, tx.start_ts);
+                if (resolved_any_lock) {
+                    if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                    lock_rounds += 1;
                     continue;
                 }
 
@@ -657,13 +864,21 @@ pub const TiKvStore = struct {
         var idx: usize = 0;
         while (idx < sorted_keys.len) {
             var attempt: usize = 0;
-            while (attempt < MAX_RETRIES) : (attempt += 1) {
+            var lock_rounds: usize = 0;
+            while (attempt < MAX_RETRIES) {
                 const reg = try self.locateRegion(io, sorted_keys[idx]);
                 defer reg.deinit(self.gpa);
 
-                // Collect consecutive keys belonging to this Region.
+                // Collect consecutive keys belonging to this Region (bounded to MAX_BATCH_KEYS/BYTES).
                 var end_idx = idx + 1;
-                while (end_idx < sorted_keys.len and reg.containsKey(sorted_keys[end_idx])) {
+                var batch_bytes: usize = sorted_keys[idx].len + 16;
+                while (end_idx < sorted_keys.len and
+                    (end_idx - idx) < MAX_BATCH_KEYS and
+                    reg.containsKey(sorted_keys[end_idx]))
+                {
+                    const nb = sorted_keys[end_idx].len + 16;
+                    if (batch_bytes + nb > MAX_BATCH_BYTES) break;
+                    batch_bytes += nb;
                     end_idx += 1;
                 }
                 const slice = sorted_keys[idx..end_idx];
@@ -679,7 +894,7 @@ pub const TiKvStore = struct {
                     .mutations = muts,
                     .primary_lock = tx.primary_key.?,
                     .start_version = tx.start_ts,
-                    .lock_ttl = DEFAULT_LOCK_TTL_MS,
+                    .lock_ttl = PESSIMISTIC_LOCK_TTL_MS,
                     .for_update_ts = tx.for_update_ts,
                     .is_first_lock = (tx.locked_keys.items.len == 0),
                 }).encode(self.gpa) catch return error.OutOfMemory;
@@ -693,19 +908,22 @@ pub const TiKvStore = struct {
                 if (resp.region_error) |re| {
                     if (re.kind != .none) {
                         try self.handleRegionError(io, reg.id, re);
+                        attempt += 1;
                         continue;
                     }
                 }
-                var saw_lock: ?proto.LockInfo = null;
+                var resolved_any_lock = false;
                 for (resp.errors.items) |ke| {
                     if (ke.locked) |lk| {
-                        saw_lock = lk;
-                        break;
+                        try self.resolveLock(io, lk, tx.start_ts);
+                        resolved_any_lock = true;
+                        continue;
                     }
                     if (!ke.isEmpty()) return mapKeyError(ke);
                 }
-                if (saw_lock) |lk| {
-                    try self.resolveLock(io, lk, tx.start_ts);
+                if (resolved_any_lock) {
+                    if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                    lock_rounds += 1;
                     continue;
                 }
 
@@ -744,17 +962,28 @@ pub const TiKvStore = struct {
         use_async_commit: bool,
     ) errors.Error!struct { min_commit_ts: u64, one_pc_commit_ts: u64, consumed_end: usize } {
         var attempt: usize = 0;
-        while (attempt < MAX_RETRIES) : (attempt += 1) {
+        var lock_rounds: usize = 0;
+        while (attempt < MAX_RETRIES) {
             const reg = try self.locateRegion(io, sorted_staged[start_idx].key);
             defer reg.deinit(self.gpa);
 
-            // Clamp group to keys still inside `reg` (handles dynamic Region split mid-commit!).
+            // Clamp batch to keys inside `reg` AND within MAX_BATCH_KEYS / MAX_BATCH_BYTES
+            // so even 250k-key overlay clears never exceed TiKV's 8 MiB raft-entry-max-size!
             var actual_end = start_idx + 1;
-            while (actual_end < end_idx and reg.containsKey(sorted_staged[actual_end].key)) {
+            var batch_bytes: usize = sorted_staged[start_idx].wireBytes();
+            while (actual_end < end_idx and
+                (actual_end - start_idx) < MAX_BATCH_KEYS and
+                reg.containsKey(sorted_staged[actual_end].key))
+            {
+                const nb = sorted_staged[actual_end].wireBytes();
+                if (batch_bytes + nb > MAX_BATCH_BYTES) break;
+                batch_bytes += nb;
                 actual_end += 1;
             }
             const split_happened = (actual_end < end_idx);
             const effective_one_pc = try_one_pc and !split_happened and start_idx == 0 and actual_end == sorted_staged.len;
+            const effective_async = use_async_commit and !effective_one_pc;
+            const lock_ttl: u64 = @min(@as(u64, 60_000), DEFAULT_LOCK_TTL_MS +| (@as(u64, sorted_staged.len / 256) * 500));
 
             const slice = sorted_staged[start_idx..actual_end];
             var muts = self.gpa.alloc(proto.Mutation, slice.len) catch return error.OutOfMemory;
@@ -779,15 +1008,15 @@ pub const TiKvStore = struct {
                 .mutations = muts,
                 .primary_lock = primary_key,
                 .start_version = tx.start_ts,
-                .lock_ttl = DEFAULT_LOCK_TTL_MS,
+                .lock_ttl = lock_ttl,
                 .is_pessimistic_lock = if (tx.locked_keys.items.len > 0) is_pess else &.{},
                 .txn_size = sorted_staged.len,
                 .for_update_ts = if (tx.locked_keys.items.len > 0) tx.for_update_ts else 0,
-                .min_commit_ts = tx.start_ts + 1,
-                .use_async_commit = use_async_commit and !effective_one_pc,
-                .secondaries = if (has_primary and use_async_commit and !effective_one_pc) secondaries else &.{},
+                .min_commit_ts = if (effective_one_pc or effective_async) tx.start_ts + 1 else 0,
+                .use_async_commit = effective_async,
+                .secondaries = if (has_primary and effective_async) secondaries else &.{},
                 .try_one_pc = effective_one_pc,
-                .max_commit_ts = tx.start_ts +| (@as(u64, 30_000) << 18),
+                .max_commit_ts = if (effective_one_pc or effective_async) tx.start_ts +| (@as(u64, 30_000) << 18) else 0,
             }).encode(self.gpa) catch return error.OutOfMemory;
             defer self.gpa.free(req);
 
@@ -799,19 +1028,22 @@ pub const TiKvStore = struct {
             if (resp.region_error) |re| {
                 if (re.kind != .none) {
                     try self.handleRegionError(io, reg.id, re);
+                    attempt += 1;
                     continue;
                 }
             }
-            var saw_lock: ?proto.LockInfo = null;
+            var resolved_any_lock = false;
             for (resp.errors.items) |ke| {
                 if (ke.locked) |lk| {
-                    saw_lock = lk;
-                    break;
+                    try self.resolveLock(io, lk, tx.start_ts);
+                    resolved_any_lock = true;
+                    continue;
                 }
                 if (!ke.isEmpty()) return mapKeyError(ke);
             }
-            if (saw_lock) |lk| {
-                try self.resolveLock(io, lk, tx.start_ts);
+            if (resolved_any_lock) {
+                if (lock_rounds >= MAX_LOCK_ROUNDS) return error.KeyIsLocked;
+                lock_rounds += 1;
                 continue;
             }
             return .{
@@ -831,7 +1063,14 @@ pub const TiKvStore = struct {
                 const reg = try self.locateRegion(io, keys[idx]);
                 defer reg.deinit(self.gpa);
                 var end_idx = idx + 1;
-                while (end_idx < keys.len and reg.containsKey(keys[end_idx])) {
+                var batch_bytes: usize = keys[idx].len + 8;
+                while (end_idx < keys.len and
+                    (end_idx - idx) < MAX_BATCH_KEYS and
+                    reg.containsKey(keys[end_idx]))
+                {
+                    const nb = keys[end_idx].len + 8;
+                    if (batch_bytes + nb > MAX_BATCH_BYTES) break;
+                    batch_bytes += nb;
                     end_idx += 1;
                 }
                 const req = (proto.CommitRequest{
@@ -867,7 +1106,16 @@ pub const TiKvStore = struct {
             const reg = self.locateRegion(io, keys[idx]) catch return;
             defer reg.deinit(self.gpa);
             var end_idx = idx + 1;
-            while (end_idx < keys.len and reg.containsKey(keys[end_idx])) end_idx += 1;
+            var batch_bytes: usize = keys[idx].len + 8;
+            while (end_idx < keys.len and
+                (end_idx - idx) < MAX_BATCH_KEYS and
+                reg.containsKey(keys[end_idx]))
+            {
+                const nb = keys[end_idx].len + 8;
+                if (batch_bytes + nb > MAX_BATCH_BYTES) break;
+                batch_bytes += nb;
+                end_idx += 1;
+            }
             const req = (proto.BatchRollbackRequest{
                 .context = reg.context(),
                 .start_version = start_ts,
@@ -892,7 +1140,16 @@ pub const TiKvStore = struct {
             const reg = self.locateRegion(io, keys[idx]) catch return;
             defer reg.deinit(self.gpa);
             var end_idx = idx + 1;
-            while (end_idx < keys.len and reg.containsKey(keys[end_idx])) end_idx += 1;
+            var batch_bytes: usize = keys[idx].len + 8;
+            while (end_idx < keys.len and
+                (end_idx - idx) < MAX_BATCH_KEYS and
+                reg.containsKey(keys[end_idx]))
+            {
+                const nb = keys[end_idx].len + 8;
+                if (batch_bytes + nb > MAX_BATCH_BYTES) break;
+                batch_bytes += nb;
+                end_idx += 1;
+            }
             const req = (proto.PessimisticRollbackRequest{
                 .context = reg.context(),
                 .start_version = tx.start_ts,
@@ -938,20 +1195,22 @@ pub const TiKvStore = struct {
             }
         }
 
-        // Collect all keys and secondary keys list (for Async Commit / 2PC / rollback).
+        // Collect all keys, total payload size, and secondary keys list.
         const all_keys = self.gpa.alloc([]const u8, tx.staged.items.len) catch return error.OutOfMemory;
         defer self.gpa.free(all_keys);
         var secondaries: std.ArrayList([]const u8) = .empty;
         defer secondaries.deinit(self.gpa);
+        var total_bytes: usize = 0;
         for (tx.staged.items, 0..) |s, i| {
             all_keys[i] = s.key;
+            total_bytes += s.wireBytes();
             if (!std.mem.eql(u8, s.key, primary_key)) {
                 secondaries.append(self.gpa, s.key) catch return error.OutOfMemory;
             }
         }
 
-        const want_one_pc = single_region and tx.opts.try_one_pc;
-        const want_async = !want_one_pc and tx.opts.use_async_commit;
+        const want_one_pc = single_region and tx.opts.try_one_pc and tx.staged.items.len <= MAX_ONE_PC_KEYS and total_bytes <= MAX_ONE_PC_BYTES;
+        const want_async = !want_one_pc and tx.opts.use_async_commit and tx.staged.items.len <= MAX_ASYNC_COMMIT_KEYS and total_bytes <= MAX_ONE_PC_BYTES;
 
         // Prewrite every Region batch sequentially (primary region first if single/sorted).
         var pos: usize = 0;
@@ -996,7 +1255,10 @@ pub const TiKvStore = struct {
         }
 
         // Path 2: Multi-Region Async Commit succeeded (every region returned min_commit_ts > 0)!
+        // Commit all locked keys at `max_min_commit_ts` (zero second TSO RTT!) so
+        // Lock CF entries are cleared immediately instead of forcing readers into resolveLock.
         if (all_async_ok) {
+            self.commitKeysBatch(io, tx.start_ts, max_min_commit_ts, all_keys) catch {};
             store_mod.stats.tikv_async_commits.inc();
             store_mod.stats.tikv_tx_ns.record(clock.phaseNs() -| tx.started_ns);
             return .{ .commit_ts = max_min_commit_ts, .mode = .async_commit };
@@ -1074,6 +1336,8 @@ const LoopbackServer = struct {
     epoch_version: u64 = 1,
     inject_epoch_mismatch_once: bool = false,
     inject_lock_once_key: ?[]u8 = null,
+    inject_live_ttl_polls: u32 = 0,
+    inject_scan_locked_keys: std.ArrayList([]u8) = .empty,
     force_min_commit_ts_zero: bool = false,
 
     tso_rpc_count: std.atomic.Value(u32) = .init(0),
@@ -1108,6 +1372,8 @@ const LoopbackServer = struct {
         self.gpa.free(self.addr_str);
         if (self.split_key) |sk| self.gpa.free(sk);
         if (self.inject_lock_once_key) |lk| self.gpa.free(lk);
+        for (self.inject_scan_locked_keys.items) |k| self.gpa.free(k);
+        self.inject_scan_locked_keys.deinit(self.gpa);
         for (self.kv_keys.items) |k| self.gpa.free(k);
         for (self.kv_vals.items) |v| self.gpa.free(v);
         self.kv_keys.deinit(self.gpa);
@@ -1325,6 +1591,18 @@ const LoopbackServer = struct {
             }
             return (proto.GetResponse{ .not_found = true }).encode(self.gpa);
         }
+        if (std.mem.eql(u8, path, "/tikvpb.Tikv/KvBatchGet")) {
+            var req = try proto.DecodedBatchGetRequest.decode(self.gpa, payload);
+            defer req.deinit(self.gpa);
+            var resp: proto.BatchGetResponse = .{};
+            defer resp.deinit(self.gpa);
+            for (req.keys.items) |k| {
+                if (self.getCommittedLocked(k)) |val| {
+                    try resp.pairs.append(self.gpa, .{ .key = k, .value = val });
+                }
+            }
+            return resp.encode(self.gpa);
+        }
         if (std.mem.eql(u8, path, "/tikvpb.Tikv/KvScan")) {
             const req = try proto.ScanRequest.decode(payload);
             var resp: proto.ScanResponse = .{};
@@ -1332,7 +1610,26 @@ const LoopbackServer = struct {
             for (self.kv_keys.items, 0..) |k, i| {
                 if (std.mem.order(u8, k, req.start_key) == .lt) continue;
                 if (req.end_key.len > 0 and std.mem.order(u8, k, req.end_key) != .lt) continue;
-                try resp.pairs.append(self.gpa, .{ .key = k, .value = self.kv_vals.items[i] });
+                var is_locked = false;
+                for (self.inject_scan_locked_keys.items) |lk| {
+                    if (std.mem.eql(u8, lk, k)) {
+                        is_locked = true;
+                        break;
+                    }
+                }
+                if (is_locked) {
+                    try resp.pairs.append(self.gpa, .{
+                        .key = k,
+                        .err = .{ .locked = .{
+                            .primary_lock = k,
+                            .lock_version = 5,
+                            .key = k,
+                            .lock_ttl = if (self.inject_live_ttl_polls > 0) 500 else 0,
+                        } },
+                    });
+                } else {
+                    try resp.pairs.append(self.gpa, .{ .key = k, .value = self.kv_vals.items[i] });
+                }
             }
             return resp.encode(self.gpa);
         }
@@ -1392,6 +1689,10 @@ const LoopbackServer = struct {
         }
         if (std.mem.eql(u8, path, "/tikvpb.Tikv/KvCheckTxnStatus")) {
             _ = self.check_txn_hits.fetchAdd(1, .monotonic);
+            if (self.inject_live_ttl_polls > 0) {
+                self.inject_live_ttl_polls -= 1;
+                return (proto.CheckTxnStatusResponse{ .lock_ttl = 15, .commit_version = 0 }).encode(self.gpa);
+            }
             return (proto.CheckTxnStatusResponse{ .lock_ttl = 0, .commit_version = 0 }).encode(self.gpa);
         }
         if (std.mem.eql(u8, path, "/tikvpb.Tikv/KvResolveLock")) {
@@ -1399,6 +1700,30 @@ const LoopbackServer = struct {
             if (self.inject_lock_once_key) |lk| {
                 self.gpa.free(lk);
                 self.inject_lock_once_key = null;
+            }
+            // Remove resolved key(s) from `inject_scan_locked_keys` (single key or all if empty).
+            var r = proto.Reader.init(payload);
+            var removed_any = false;
+            while (!r.eof()) {
+                const tag = r.readTag() catch break;
+                if (tag.field == 5) {
+                    const rk = r.readBytes() catch break;
+                    var j: usize = 0;
+                    while (j < self.inject_scan_locked_keys.items.len) {
+                        if (std.mem.eql(u8, self.inject_scan_locked_keys.items[j], rk)) {
+                            self.gpa.free(self.inject_scan_locked_keys.swapRemove(j));
+                            removed_any = true;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    r.skipField(tag.wt, 1) catch break;
+                }
+            }
+            if (!removed_any and self.inject_scan_locked_keys.items.len > 0) {
+                for (self.inject_scan_locked_keys.items) |k| self.gpa.free(k);
+                self.inject_scan_locked_keys.clearRetainingCapacity();
             }
             return (proto.SimpleKvResponse{}).encode(self.gpa);
         }
@@ -1528,7 +1853,73 @@ test "TiKvStore end-to-end HTTP/2 gRPC wire test: 1PC, Region split retry, Async
         try testing.expect(srv.pess_rollback_hits.load(.monotonic) >= 2);
     }
 
+    // 8. KvBatchGet across multiple regions + missing key + read-your-own-writes overlay!
+    {
+        var tx = try ms.begin(io, .{});
+        defer tx.deinit();
+        const k_missing = keyspace.inodeKey(1, keyspace.mintIno(10, 9999));
+        const k_staged = keyspace.inodeKey(1, keyspace.mintIno(10, 8888));
+        try tx.put(&k_staged, "staged-val");
+        var bg = try tx.batchGet(gpa, &.{ &k_parent, &k_missing, &k_other_slot, &k_staged });
+        defer bg.deinit(gpa);
+        try testing.expectEqualStrings("dir-inode", bg.values[0].?);
+        try testing.expect(bg.values[1] == null);
+        try testing.expectEqualStrings("moved-dst", bg.values[2].?);
+        try testing.expectEqualStrings("staged-val", bg.values[3].?);
+    }
+
     srv.stop.store(true, .release);
     client.deinit(io);
     accept_thread.join();
+}
+
+test "TiKvStore lock resolution regression: KvScan waits past 16 TTL polls and resolves >16 locked keys without fake RegionEpochMismatch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const srv = try LoopbackServer.start(gpa, io);
+    defer srv.deinit(io);
+
+    const accept_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *LoopbackServer) void {
+            const conn = s.server.accept(testing.io) catch return;
+            s.serveConn(testing.io, conn);
+        }
+    }.run, .{srv});
+
+    var client = try TiKvStore.init(gpa, io, srv.addr_str);
+    defer {
+        srv.stop.store(true, .release);
+        client.deinit(io);
+        accept_thread.join();
+    }
+    const ms = client.metaStore();
+
+    // Seed 20 keys in slot 10 and lock ALL 20 of them, plus require 20 TTL polls on the first lock!
+    {
+        var tx = try ms.begin(io, .{});
+        errdefer tx.deinit();
+        for (0..20) |i| {
+            const k = keyspace.inodeKey(1, keyspace.mintIno(10, @intCast(100 + i)));
+            try tx.put(&k, "val");
+        }
+        _ = try tx.commit();
+    }
+    {
+        srv.mu.lockUncancelable(io);
+        srv.inject_live_ttl_polls = 20;
+        for (0..20) |i| {
+            const k = keyspace.inodeKey(1, keyspace.mintIno(10, @intCast(100 + i)));
+            try srv.inject_scan_locked_keys.append(gpa, try gpa.dupe(u8, &k));
+        }
+        srv.mu.unlock(io);
+    }
+
+    var tx = try ms.begin(io, .{});
+    defer tx.deinit();
+    const pfx_start = keyspace.slotPrefix(1, 10);
+    const pfx_end = keyspace.slotPrefix(1, 11);
+    var sr = try tx.scan(gpa, &pfx_start, &pfx_end, 64);
+    defer sr.deinit(gpa);
+    try testing.expectEqual(@as(usize, 20), sr.items.items.len);
 }
