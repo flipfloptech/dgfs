@@ -36,6 +36,7 @@ const materializer_mod = @import("../data/materializer.zig");
 const reconcile_mod = @import("../data/reconcile.zig");
 const watcher_mod = @import("../data/watcher.zig");
 const posix_fs = @import("../fs/posix.zig");
+const meta_query = @import("../fs/meta_query.zig");
 const quota_mod = @import("../fs/quota.zig");
 const fsck_mod = @import("../fs/fsck.zig");
 const identity_mod = @import("../backend/identity.zig");
@@ -436,6 +437,8 @@ pub const WebServer = struct {
             self.handleFsDelXattr(stream, req, session);
         } else if (std.mem.eql(u8, req.path, "/api/v1/fs/materialize") and req.method == .POST) {
             self.handleFsMaterializeOne(stream, req, session);
+        } else if (std.mem.eql(u8, req.path, "/api/v1/meta/search") and req.method == .GET) {
+            self.handleMetaSearch(stream, req, session);
         } else {
             http.sendJsonError(stream, self.io, self.gpa, "404 Not Found", "unknown API endpoint");
         }
@@ -1824,6 +1827,94 @@ pub const WebServer = struct {
         }) catch return;
         http.sendJson(stream, self.io, "200 OK", "", resp);
     }
+
+    fn handleMetaSearch(self: *WebServer, stream: *http.Transport, req: http.RequestHead, session: auth_mod.Session) void {
+        const q_raw = (http.queryParamAlloc(self.gpa, req.query, "q") catch null) orelse {
+            http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", "missing q query parameter");
+            return;
+        };
+        defer self.gpa.free(q_raw);
+
+        const parsed = meta_query.parse(self.gpa, q_raw) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, "400 Bad Request", @errorName(err));
+            return;
+        };
+        defer parsed.deinit(self.gpa);
+
+        const raw_path = http.queryParamAlloc(self.gpa, req.query, "path") catch null;
+        defer if (raw_path) |rp| self.gpa.free(rp);
+        var cpath_owned: ?[]u8 = null;
+        defer if (cpath_owned) |cp| self.gpa.free(cp);
+        if (raw_path) |rp| {
+            if (rp.len > 0) {
+                cpath_owned = http.canonicalizePath(self.gpa, rp) catch |err| {
+                    http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+                    return;
+                };
+            }
+        }
+
+        const type_raw = http.queryParamAlloc(self.gpa, req.query, "type") catch null;
+        defer if (type_raw) |tr| self.gpa.free(tr);
+        const ftype: posix_fs.SearchFileType = if (type_raw) |t| blk: {
+            if (std.mem.eql(u8, t, "file")) break :blk .file;
+            if (std.mem.eql(u8, t, "dir")) break :blk .dir;
+            break :blk .any;
+        } else .any;
+
+        const lim_raw = http.queryParamAlloc(self.gpa, req.query, "limit") catch null;
+        defer if (lim_raw) |lr| self.gpa.free(lr);
+        const limit: usize = if (lim_raw) |lr| std.fmt.parseInt(usize, lr, 10) catch 200 else 200;
+
+        var res = self.fs.searchMetaParsed(self.io, self.gpa, parsed.root, .{
+            .path_prefix = cpath_owned,
+            .file_type = ftype,
+            .limit = 0,
+            .include_meta = true,
+        }) catch |err| {
+            http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
+            return;
+        };
+        defer res.deinit(self.gpa);
+
+        var out: Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        const w = &out.writer;
+        w.writeAll("{\"ok\":true,\"query\":") catch return;
+        http.writeJsonString(w, q_raw) catch return;
+        w.print(",\"indexed\":{},\"hits\":[", .{!res.used_universe_scan}) catch return;
+
+        var emitted: usize = 0;
+        var total_visible: usize = 0;
+        for (res.hits.items) |hit| {
+            // Strict POSIX `(uid, gid, groups)` traverse enforcement: never leak paths outside user's DAC access!
+            _ = self.resolveWithTraverse(hit.path, session) catch continue;
+            total_visible += 1;
+            if (limit > 0 and emitted >= limit) continue;
+            if (emitted > 0) w.writeByte(',') catch return;
+            const kind_s: []const u8 = switch (hit.mode & linux.S.IFMT) {
+                linux.S.IFDIR => "dir",
+                linux.S.IFREG => "file",
+                linux.S.IFLNK => "symlink",
+                else => "other",
+            };
+            w.print("{{\"ino\":{d},\"type\":\"{s}\",\"size\":{d},\"mode\":{d},\"uid\":{d},\"gid\":{d},\"mtime_ns\":{d},\"backend_id\":{d},\"path\":", .{
+                hit.ino, kind_s, hit.size, hit.mode & 0o7777, hit.uid, hit.gid, hit.mtime_ns, hit.backend_id,
+            }) catch return;
+            http.writeJsonString(w, hit.path) catch return;
+            w.writeAll(",\"meta\":{") catch return;
+            for (hit.meta.items, 0..) |m, mi| {
+                if (mi > 0) w.writeByte(',') catch return;
+                http.writeJsonString(w, m.name) catch return;
+                w.writeByte(':') catch return;
+                http.writeJsonString(w, m.value) catch return;
+            }
+            w.writeAll("}}") catch return;
+            emitted += 1;
+        }
+        w.print("],\"total\":{d},\"shown\":{d}}}", .{ total_visible, emitted }) catch return;
+        http.sendJson(stream, self.io, "200 OK", "", out.written());
+    }
 };
 
 fn sendStatic(stream: *http.Transport, io: Io, content_type: []const u8, body: []const u8, head_only: bool) void {
@@ -2017,6 +2108,34 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     const bad_up = try httpCall(gpa, io, srv.listen_addr_str, bad_up_req);
     defer gpa.free(bad_up);
     try testing.expect(std.mem.indexOf(u8, bad_up, "403 Forbidden") != null);
+
+    // 8c. Metadata search API (`/api/v1/meta/search`) enforces POSIX traverse isolation & boolean queries!
+    const priv_dir = try fs.mkdir(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d_loc.ino, "private_1000", 0o700);
+    const priv_file = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, priv_dir.ino, "hidden.dat", 0o100600, 0);
+    try fs.setMetaBatch(io, priv_file.ino, &.{ .{ .key = "project", .value = "apollo" }, .{ .key = "tier", .value = "hot" } });
+    try fs.setMetaBatch(io, secret.ino, &.{ .{ .key = "project", .value = "apollo" }, .{ .key = "tier", .value = "warm" } });
+
+    const s_admin_req = try std.fmt.allocPrint(gpa, "GET /api/v1/meta/search?q=project%3Aapollo%20AND%20!tier%3Acold HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{auth.primaryBootstrapToken()});
+    defer gpa.free(s_admin_req);
+    const s_admin = try httpCall(gpa, io, srv.listen_addr_str, s_admin_req);
+    defer gpa.free(s_admin);
+    try testing.expect(std.mem.indexOf(u8, s_admin, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, s_admin, "/local/private_1000/hidden.dat") != null);
+    try testing.expect(std.mem.indexOf(u8, s_admin, "\"total\":2") != null);
+
+    // Alice (uid=2000) CANNOT traverse 0700 private_1000 -> hidden.dat MUST NOT leak in search results!
+    const s_alice_req = "GET /api/v1/meta/search?q=project%3Aapollo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice-user-token-999999\r\n\r\n";
+    const s_alice = try httpCall(gpa, io, srv.listen_addr_str, s_alice_req);
+    defer gpa.free(s_alice);
+    try testing.expect(std.mem.indexOf(u8, s_alice, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, s_alice, "hidden.dat") == null);
+    try testing.expect(std.mem.indexOf(u8, s_alice, "\"total\":1") != null);
+
+    // Invalid query returns 400 Bad Request cleanly.
+    const s_bad_req = "GET /api/v1/meta/search?q=(project%3Aapollo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice-user-token-999999\r\n\r\n";
+    const s_bad = try httpCall(gpa, io, srv.listen_addr_str, s_bad_req);
+    defer gpa.free(s_bad);
+    try testing.expect(std.mem.indexOf(u8, s_bad, "400 Bad Request") != null);
 
     // 9. Native Pure-Zig TLS 1.3 HTTPS server test (`tls_mode = .auto`) via real Zig std.crypto.tls.Client!
     const https_srv = try WebServer.start(gpa, io, fs, auth, null, .{

@@ -27,6 +27,7 @@ pub const FsckReport = struct {
     dentries_checked: u64 = 0,
     bindings_checked: u64 = 0,
     quotas_checked: u64 = 0,
+    meta_idx_checked: u64 = 0,
 
     dangling_dentries: u64 = 0,
     nlink_mismatches: u64 = 0,
@@ -34,6 +35,7 @@ pub const FsckReport = struct {
     binding_anomalies: u64 = 0,
     materialize_q_anomalies: u64 = 0,
     quota_mismatches: u64 = 0,
+    meta_idx_anomalies: u64 = 0,
     repairs_applied: u64 = 0,
 
     pub fn isClean(self: FsckReport) bool {
@@ -42,7 +44,8 @@ pub const FsckReport = struct {
 
     pub fn totalIssues(self: FsckReport) u64 {
         return self.dangling_dentries + self.nlink_mismatches + self.orphan_anomalies +
-            self.binding_anomalies + self.materialize_q_anomalies + self.quota_mismatches;
+            self.binding_anomalies + self.materialize_q_anomalies + self.quota_mismatches +
+            self.meta_idx_anomalies;
     }
 };
 
@@ -65,6 +68,10 @@ pub const Fsck = struct {
         defer child_subdirs.deinit(self.gpa);
         var dirty_inos: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer dirty_inos.deinit(self.gpa);
+        var exp_meta_key: std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, keyspace.MetaIndexRecord) = .empty;
+        defer exp_meta_key.deinit(self.gpa);
+        var exp_meta_kv: std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, keyspace.MetaIndexRecord) = .empty;
+        defer exp_meta_kv.deinit(self.gpa);
 
         // 1. Paginated scan of ALL DOMAIN_SLOT keys (inodes, dentries, bindings) —
         //    never truncates at 65,536 keys and keeps every TiKV RPC bounded!
@@ -134,6 +141,20 @@ pub const Fsck = struct {
                             ino, b.backend_id, b.flags, b.physical_key, b.desired_path, e,
                         });
                         rep.binding_anomalies += 1;
+                    }
+                }
+            } else if (kv.key.len == @sizeOf(keyspace.XattrKeyBuf) and kv.key[7] == @backingInt(keyspace.SlotKind.xattr)) {
+                const ino = std.mem.readInt(u64, kv.key[8..16], .big);
+                if (!inodes.contains(ino)) continue;
+                const dec = posix_fs.decodeXattr(kv.value) catch continue;
+                if (std.mem.startsWith(u8, dec.name, keyspace.META_XATTR_PREFIX) and dec.name.len > keyspace.META_XATTR_PREFIX.len) {
+                    const mk = dec.name[keyspace.META_XATTR_PREFIX.len..];
+                    if (mk.len <= keyspace.MAX_META_KEY_LEN and dec.value.len <= keyspace.MAX_META_VAL_LEN) {
+                        const kk = keyspace.metaKeyIdxKey(self.fs.ns_id, keyspace.metaKeyHash64(mk), ino);
+                        const kvk = keyspace.metaKvIdxKey(self.fs.ns_id, keyspace.metaKvHash64(mk, dec.value), ino);
+                        const rec: keyspace.MetaIndexRecord = .{ .key = mk, .value = dec.value };
+                        exp_meta_key.put(self.gpa, kk, rec) catch return error.OutOfMemory;
+                        exp_meta_kv.put(self.gpa, kvk, rec) catch return error.OutOfMemory;
                     }
                 }
             }
@@ -224,6 +245,111 @@ pub const Fsck = struct {
         if (repair and rep.quota_mismatches > 0) {
             const fixed = try qm.recount(io);
             rep.repairs_applied += fixed;
+        }
+
+        // 7. Verify Metadata Inverted Indices (`0x0D` meta_key_idx & `0x0E` meta_kv_idx)
+        //    bidirectionally against live `user.dgfs.meta.*` xattrs!
+        var stale_idx_keys: std.ArrayList([]u8) = .empty;
+        defer {
+            for (stale_idx_keys.items) |k| self.gpa.free(k);
+            stale_idx_keys.deinit(self.gpa);
+        }
+        const BackfillOp = struct { key: keyspace.MetaIdxKeyBuf, rec: keyspace.MetaIndexRecord };
+        var backfill_ops: std.ArrayList(BackfillOp) = .empty;
+        defer backfill_ops.deinit(self.gpa);
+
+        const idx_tables = [_]struct {
+            pfx: [6]u8,
+            expected: *std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, keyspace.MetaIndexRecord),
+        }{
+            .{ .pfx = keyspace.metaKeyIdxAllPrefix(self.fs.ns_id), .expected = &exp_meta_key },
+            .{ .pfx = keyspace.metaKvIdxAllPrefix(self.fs.ns_id), .expected = &exp_meta_kv },
+        };
+
+        for (idx_tables) |tbl| {
+            var idx_end_buf: [6]u8 = undefined;
+            const idx_end = keyspace.prefixEnd(&tbl.pfx, &idx_end_buf).?;
+            var idx_scan = try scanAllPrefix(&tx, self.gpa, &tbl.pfx, idx_end, SCAN_PAGE_SIZE);
+            defer idx_scan.deinit(self.gpa);
+
+            var seen: std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, void) = .empty;
+            defer seen.deinit(self.gpa);
+
+            for (idx_scan.items.items) |kv| {
+                rep.meta_idx_checked += 1;
+                if (kv.key.len != @sizeOf(keyspace.MetaIdxKeyBuf)) {
+                    rep.meta_idx_anomalies += 1;
+                    if (repair) {
+                        const kd = self.gpa.dupe(u8, kv.key) catch return error.OutOfMemory;
+                        stale_idx_keys.append(self.gpa, kd) catch {
+                            self.gpa.free(kd);
+                            return error.OutOfMemory;
+                        };
+                    }
+                    continue;
+                }
+                const kbuf: keyspace.MetaIdxKeyBuf = kv.key[0..@sizeOf(keyspace.MetaIdxKeyBuf)].*;
+                const dec_opt = keyspace.MetaIndexRecord.decode(kv.value) catch null;
+                const exp_opt = tbl.expected.get(kbuf);
+                if (dec_opt != null and exp_opt != null and
+                    std.mem.eql(u8, dec_opt.?.key, exp_opt.?.key) and
+                    std.mem.eql(u8, dec_opt.?.value, exp_opt.?.value))
+                {
+                    seen.put(self.gpa, kbuf, {}) catch return error.OutOfMemory;
+                } else {
+                    rep.meta_idx_anomalies += 1;
+                    if (repair) {
+                        if (exp_opt) |exp_rec| {
+                            backfill_ops.append(self.gpa, .{ .key = kbuf, .rec = exp_rec }) catch return error.OutOfMemory;
+                            seen.put(self.gpa, kbuf, {}) catch return error.OutOfMemory;
+                        } else {
+                            const kd = self.gpa.dupe(u8, kv.key) catch return error.OutOfMemory;
+                            stale_idx_keys.append(self.gpa, kd) catch {
+                                self.gpa.free(kd);
+                                return error.OutOfMemory;
+                            };
+                        }
+                    }
+                }
+            }
+
+            var eit = tbl.expected.iterator();
+            while (eit.next()) |entry| {
+                if (!seen.contains(entry.key_ptr.*)) {
+                    rep.meta_idx_anomalies += 1;
+                    if (repair) {
+                        backfill_ops.append(self.gpa, .{ .key = entry.key_ptr.*, .rec = entry.value_ptr.* }) catch return error.OutOfMemory;
+                    }
+                }
+            }
+        }
+
+        if (repair and (stale_idx_keys.items.len > 0 or backfill_ops.items.len > 0)) {
+            const CHUNK: usize = 256;
+            var di: usize = 0;
+            while (di < stale_idx_keys.items.len) {
+                const end = @min(di + CHUNK, stale_idx_keys.items.len);
+                var rtx = try self.fs.store.begin(io, .{});
+                defer rtx.deinit();
+                for (stale_idx_keys.items[di..end]) |k| try rtx.delete(k);
+                _ = try rtx.commit();
+                rep.repairs_applied += (end - di);
+                di = end;
+            }
+            var bi: usize = 0;
+            while (bi < backfill_ops.items.len) {
+                const end = @min(bi + CHUNK, backfill_ops.items.len);
+                var rtx = try self.fs.store.begin(io, .{});
+                defer rtx.deinit();
+                for (backfill_ops.items[bi..end]) |op| {
+                    const enc = op.rec.encodeAlloc(self.gpa) catch return error.OutOfMemory;
+                    defer self.gpa.free(enc);
+                    try rtx.put(&op.key, enc);
+                }
+                _ = try rtx.commit();
+                rep.repairs_applied += (end - bi);
+                bi = end;
+            }
         }
         return rep;
     }

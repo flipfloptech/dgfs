@@ -34,6 +34,7 @@ const wal_mod = @import("../data/wal.zig");
 const overlay = @import("../data/overlay.zig");
 const acl = @import("acl.zig");
 const control = @import("control.zig");
+const meta_query = @import("meta_query.zig");
 const quota_mod = @import("quota.zig");
 
 pub const XATTR_PARENT = "system.gfs.parent";
@@ -125,6 +126,56 @@ pub const OwnedXattr = struct {
     }
 };
 
+pub const MetaPair = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub const SearchFileType = enum {
+    any,
+    file,
+    dir,
+};
+
+pub const SearchOptions = struct {
+    /// Optional canonical directory/path prefix to scope results (e.g. "/nfs/datasets").
+    path_prefix: ?[]const u8 = null,
+    file_type: SearchFileType = .any,
+    /// Maximum hits to return (`0` = unlimited).
+    limit: usize = 0,
+    /// Populate `hit.meta` with all `user.dgfs.meta.*` attributes for each hit.
+    include_meta: bool = false,
+};
+
+pub const SearchHit = struct {
+    ino: u64,
+    path: []u8,
+    mode: u32,
+    size: u64,
+    uid: u32,
+    gid: u32,
+    mtime_ns: i64,
+    backend_id: u32,
+    meta: std.ArrayList(OwnedXattr) = .empty,
+
+    pub fn deinit(self: *SearchHit, gpa: Allocator) void {
+        gpa.free(self.path);
+        for (self.meta.items) |m| m.deinit(gpa);
+        self.meta.deinit(gpa);
+    }
+};
+
+pub const SearchResult = struct {
+    hits: std.ArrayList(SearchHit) = .empty,
+    total_matched: usize = 0,
+    used_universe_scan: bool = false,
+
+    pub fn deinit(self: *SearchResult, gpa: Allocator) void {
+        for (self.hits.items) |*h| h.deinit(gpa);
+        self.hits.deinit(gpa);
+    }
+};
+
 pub const DirEntryOut = struct {
     ino: u64,
     cookie: u64,
@@ -181,9 +232,9 @@ fn encodeXattr(gpa: Allocator, name: []const u8, val: []const u8) errors.Error![
     return buf;
 }
 
-const DecodedXattr = struct { name: []const u8, value: []const u8 };
+pub const DecodedXattr = struct { name: []const u8, value: []const u8 };
 
-fn decodeXattr(bytes: []const u8) errors.Error!DecodedXattr {
+pub fn decodeXattr(bytes: []const u8) errors.Error!DecodedXattr {
     if (bytes.len < @sizeOf(XattrWireHeader)) return error.Corrupt;
     if (!checksum.verify(bytes, @offsetOf(XattrWireHeader, "csum_le"))) return error.Corrupt;
     var hdr: XattrWireHeader = undefined;
@@ -826,11 +877,93 @@ pub const PosixFs = struct {
         try tx.put(&dk, enc);
     }
 
+    fn metaKeyFromXattrName(name: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, name, keyspace.META_XATTR_PREFIX)) return null;
+        const k = name[keyspace.META_XATTR_PREFIX.len..];
+        if (k.len == 0 or k.len > keyspace.MAX_META_KEY_LEN) return null;
+        return k;
+    }
+
+    fn validateMetaKey(key: []const u8) errors.Error!void {
+        if (key.len == 0 or key.len > keyspace.MAX_META_KEY_LEN) return error.InvalidArgument;
+        if (std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidArgument;
+    }
+
+    fn formatMetaXattrName(key: []const u8, buf: *[256]u8) errors.Error![]const u8 {
+        try validateMetaKey(key);
+        const pfx = keyspace.META_XATTR_PREFIX;
+        @memcpy(buf[0..pfx.len], pfx);
+        @memcpy(buf[pfx.len..][0..key.len], key);
+        return buf[0 .. pfx.len + key.len];
+    }
+
+    fn putMetaIndexInTx(self: *const PosixFs, tx: *store_mod.Tx, ino: u64, meta_key: []const u8, value: []const u8, old_value: ?[]const u8) errors.Error!void {
+        if (old_value) |ov| {
+            if (!std.mem.eql(u8, ov, value)) {
+                const old_kvk = keyspace.metaKvIdxKey(self.ns_id, keyspace.metaKvHash64(meta_key, ov), ino);
+                try tx.delete(&old_kvk);
+            }
+        }
+        const rec: keyspace.MetaIndexRecord = .{ .key = meta_key, .value = value };
+        const enc = rec.encodeAlloc(self.gpa) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        defer self.gpa.free(enc);
+        const kk = keyspace.metaKeyIdxKey(self.ns_id, keyspace.metaKeyHash64(meta_key), ino);
+        const kvk = keyspace.metaKvIdxKey(self.ns_id, keyspace.metaKvHash64(meta_key, value), ino);
+        try tx.put(&kk, enc);
+        try tx.put(&kvk, enc);
+    }
+
+    fn removeMetaIndexInTx(self: *const PosixFs, tx: *store_mod.Tx, ino: u64, meta_key: []const u8, old_value: []const u8) errors.Error!void {
+        const kk = keyspace.metaKeyIdxKey(self.ns_id, keyspace.metaKeyHash64(meta_key), ino);
+        const kvk = keyspace.metaKvIdxKey(self.ns_id, keyspace.metaKvHash64(meta_key, old_value), ino);
+        try tx.delete(&kk);
+        try tx.delete(&kvk);
+    }
+
+    fn scanAllPrefixInTx(tx: *store_mod.Tx, gpa: Allocator, start_pfx: []const u8, end_key: []const u8, page_size: u32) errors.Error!store_mod.ScanResult {
+        var out: store_mod.ScanResult = .{};
+        errdefer out.deinit(gpa);
+
+        var cursor = gpa.dupe(u8, start_pfx) catch return error.OutOfMemory;
+        defer gpa.free(cursor);
+
+        while (true) {
+            var page = try tx.scan(gpa, cursor, end_key, page_size);
+            defer page.deinit(gpa);
+            if (page.items.items.len == 0) break;
+
+            const got_len = page.items.items.len;
+            const last_key = page.items.items[got_len - 1].key;
+
+            var next_cursor = gpa.alloc(u8, last_key.len + 1) catch return error.OutOfMemory;
+            @memcpy(next_cursor[0..last_key.len], last_key);
+            next_cursor[last_key.len] = 0x00;
+
+            out.items.ensureUnusedCapacity(gpa, got_len) catch {
+                gpa.free(next_cursor);
+                return error.OutOfMemory;
+            };
+            out.items.appendSliceAssumeCapacity(page.items.items);
+            page.items.clearRetainingCapacity();
+
+            gpa.free(cursor);
+            cursor = next_cursor;
+            if (got_len < page_size) break;
+        }
+        return out;
+    }
+
     fn putXattrInTx(self: *const PosixFs, tx: *store_mod.Tx, ino: u64, name: []const u8, value: []const u8, flags: u32) errors.Error!void {
         const h56 = keyspace.xattrHash56(&self.name_key, name);
         var coll: u16 = 0;
         var target_coll: ?u8 = null;
         var existed = false;
+        var old_val: ?[]u8 = null;
+        defer if (old_val) |ov| self.gpa.free(ov);
+
         while (coll < 256) : (coll += 1) {
             const xk = keyspace.xattrKey(self.ns_id, ino, h56, @intCast(coll));
             const raw = try tx.get(self.gpa, &xk);
@@ -840,6 +973,9 @@ pub const PosixFs = struct {
                 if (std.mem.eql(u8, dec.name, name)) {
                     existed = true;
                     target_coll = @intCast(coll);
+                    if (metaKeyFromXattrName(name) != null) {
+                        old_val = self.gpa.dupe(u8, dec.value) catch return error.OutOfMemory;
+                    }
                     break;
                 }
             } else {
@@ -854,6 +990,9 @@ pub const PosixFs = struct {
         defer self.gpa.free(enc);
         const xk = keyspace.xattrKey(self.ns_id, ino, h56, c);
         try tx.put(&xk, enc);
+        if (metaKeyFromXattrName(name)) |mk| {
+            try self.putMetaIndexInTx(tx, ino, mk, value, old_val);
+        }
     }
 
     fn getXattrInTx(self: *const PosixFs, tx: *store_mod.Tx, gpa: Allocator, ino: u64, name: []const u8) errors.Error![]u8 {
@@ -880,6 +1019,9 @@ pub const PosixFs = struct {
             defer self.gpa.free(raw);
             const dec = try decodeXattr(raw);
             if (std.mem.eql(u8, dec.name, name)) {
+                if (metaKeyFromXattrName(name)) |mk| {
+                    try self.removeMetaIndexInTx(tx, ino, mk, dec.value);
+                }
                 try tx.delete(&xk);
                 return;
             }
@@ -891,9 +1033,14 @@ pub const PosixFs = struct {
         const xpfx = keyspace.xattrPrefix(self.ns_id, ino);
         var xend_buf: [16]u8 = undefined;
         const xend = keyspace.prefixEnd(&xpfx, &xend_buf) orelse return;
-        var scan = try tx.scan(self.gpa, &xpfx, xend, 4096);
+        var scan = try scanAllPrefixInTx(tx, self.gpa, &xpfx, xend, 1024);
         defer scan.deinit(self.gpa);
         for (scan.items.items) |kv| {
+            if (decodeXattr(kv.value)) |dec| {
+                if (metaKeyFromXattrName(dec.name)) |mk| {
+                    try self.removeMetaIndexInTx(tx, ino, mk, dec.value);
+                }
+            } else |_| {}
             try tx.delete(kv.key);
         }
     }
@@ -4731,7 +4878,7 @@ pub const PosixFs = struct {
         const xpfx = keyspace.xattrPrefix(self.ns_id, ino);
         var xend_buf: [16]u8 = undefined;
         const xend = keyspace.prefixEnd(&xpfx, &xend_buf).?;
-        var scan = try tx.scan(self.gpa, &xpfx, xend, 1024);
+        var scan = try scanAllPrefixInTx(&tx, self.gpa, &xpfx, xend, 1024);
         defer scan.deinit(self.gpa);
 
         var out: std.ArrayList(u8) = .empty;
@@ -4822,7 +4969,7 @@ pub const PosixFs = struct {
         const xpfx = keyspace.xattrPrefix(self.ns_id, ino);
         var xend_buf: [16]u8 = undefined;
         const xend = keyspace.prefixEnd(&xpfx, &xend_buf).?;
-        var scan = try tx.scan(self.gpa, &xpfx, xend, 256);
+        var scan = try scanAllPrefixInTx(&tx, self.gpa, &xpfx, xend, 1024);
         defer scan.deinit(self.gpa);
         for (scan.items.items) |kv| {
             const dec = try decodeXattr(kv.value);
@@ -4836,6 +4983,622 @@ pub const PosixFs = struct {
             };
         }
         return out;
+    }
+
+    // -----------------------------------------------------------------------
+    // Unlimited Key:Value Metadata Attributes & Indexed Boolean Search
+    // -----------------------------------------------------------------------
+
+    /// Atomically set one or more `key:value` metadata attributes on any file or
+    /// directory (stored under `user.dgfs.meta.<key>` and indexed in TiKV).
+    /// Supports unlimited attributes per inode; chunks > 256 pairs across commits.
+    pub fn setMetaBatch(self: *PosixFs, io: Io, ino: u64, pairs: []const MetaPair) errors.Error!void {
+        try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
+        for (pairs) |p| {
+            try validateMetaKey(p.key);
+            if (p.value.len > keyspace.MAX_META_VAL_LEN) return error.InvalidArgument;
+        }
+        self.lockTreeShared(io);
+        defer self.unlockTreeShared(io);
+
+        const CHUNK: usize = 256;
+        var offset: usize = 0;
+        while (offset < pairs.len or (pairs.len == 0 and offset == 0)) {
+            const end = @min(offset + CHUNK, pairs.len);
+            const batch = pairs[offset..end];
+
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var tx = try self.store.begin(io, .{});
+                defer tx.deinit();
+                var rec = try self.loadInode(&tx, ino);
+                if (!self.isInodeVisible(rec)) return error.FileNotFound;
+                if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
+                if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
+                if (batch.len == 0) return;
+
+                for (batch) |p| {
+                    var nbuf: [256]u8 = undefined;
+                    const full_name = try formatMetaXattrName(p.key, &nbuf);
+                    try self.putXattrInTx(&tx, ino, full_name, p.value, 0);
+                }
+                rec.ctime_ns = nowNs();
+                try self.saveInode(&tx, ino, rec);
+                _ = tx.commit() catch |err| {
+                    if (isTransientTxErr(err) and attempt < 8) continue;
+                    return err;
+                };
+                break;
+            }
+            offset = end;
+            if (pairs.len == 0) break;
+        }
+    }
+
+    /// Fetch a single `key:value` metadata attribute by short key name.
+    pub fn getMeta(self: *PosixFs, io: Io, gpa: Allocator, ino: u64, key: []const u8) errors.Error![]u8 {
+        var nbuf: [256]u8 = undefined;
+        const full_name = try formatMetaXattrName(key, &nbuf);
+        try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, null);
+        var tx = try self.store.begin(io, .{});
+        defer tx.deinit();
+        const rec = try self.loadInode(&tx, ino);
+        if (!self.isInodeVisible(rec)) return error.FileNotFound;
+        return self.getXattrInTx(&tx, gpa, ino, full_name);
+    }
+
+    /// List ALL `key:value` metadata attributes on any file or directory (paginated,
+    /// zero count limit), returned with short key names sorted alphabetically.
+    pub fn listMeta(self: *PosixFs, io: Io, gpa: Allocator, ino: u64) errors.Error!std.ArrayList(OwnedXattr) {
+        try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, null);
+        var tx = try self.store.begin(io, .{});
+        defer tx.deinit();
+        const rec = try self.loadInode(&tx, ino);
+        if (!self.isInodeVisible(rec)) return error.FileNotFound;
+        return self.listMetaInTx(&tx, gpa, ino);
+    }
+
+    fn listMetaInTx(self: *const PosixFs, tx: *store_mod.Tx, gpa: Allocator, ino: u64) errors.Error!std.ArrayList(OwnedXattr) {
+        var out: std.ArrayList(OwnedXattr) = .empty;
+        errdefer {
+            for (out.items) |x| x.deinit(gpa);
+            out.deinit(gpa);
+        }
+        const xpfx = keyspace.xattrPrefix(self.ns_id, ino);
+        var xend_buf: [16]u8 = undefined;
+        const xend = keyspace.prefixEnd(&xpfx, &xend_buf).?;
+        var scan = try scanAllPrefixInTx(tx, self.gpa, &xpfx, xend, 1024);
+        defer scan.deinit(self.gpa);
+        for (scan.items.items) |kv| {
+            const dec = try decodeXattr(kv.value);
+            const mk = metaKeyFromXattrName(dec.name) orelse continue;
+            const k = gpa.dupe(u8, mk) catch return error.OutOfMemory;
+            errdefer gpa.free(k);
+            const v = gpa.dupe(u8, dec.value) catch return error.OutOfMemory;
+            out.append(gpa, .{ .name = k, .value = v }) catch {
+                gpa.free(v);
+                return error.OutOfMemory;
+            };
+        }
+        std.mem.sort(OwnedXattr, out.items, {}, struct {
+            fn lessThan(_: void, a: OwnedXattr, b: OwnedXattr) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        return out;
+    }
+
+    /// Remove specified metadata keys (or ALL metadata keys when `remove_all == true`)
+    /// from any file or directory, updating the inverted TiKV index atomically.
+    pub fn removeMetaBatch(self: *PosixFs, io: Io, ino: u64, keys: []const []const u8, remove_all: bool) errors.Error!usize {
+        try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
+        if (!remove_all) {
+            for (keys) |k| try validateMetaKey(k);
+        }
+        self.lockTreeShared(io);
+        defer self.unlockTreeShared(io);
+
+        var owned_all: std.ArrayList(OwnedXattr) = .empty;
+        defer {
+            for (owned_all.items) |x| x.deinit(self.gpa);
+            owned_all.deinit(self.gpa);
+        }
+        var key_slices: std.ArrayList([]const u8) = .empty;
+        defer key_slices.deinit(self.gpa);
+
+        const target_keys: []const []const u8 = if (remove_all) blk: {
+            {
+                var check_tx = try self.store.begin(io, .{});
+                defer check_tx.deinit();
+                const rec = try self.loadInode(&check_tx, ino);
+                if (!self.isInodeVisible(rec)) return error.FileNotFound;
+                if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
+                if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
+                owned_all = try self.listMetaInTx(&check_tx, self.gpa, ino);
+            }
+            for (owned_all.items) |x| {
+                key_slices.append(self.gpa, x.name) catch return error.OutOfMemory;
+            }
+            break :blk key_slices.items;
+        } else keys;
+
+        if (target_keys.len == 0) {
+            var check_tx = try self.store.begin(io, .{});
+            defer check_tx.deinit();
+            const rec = try self.loadInode(&check_tx, ino);
+            if (!self.isInodeVisible(rec)) return error.FileNotFound;
+            if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
+            if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
+            return 0;
+        }
+
+        const CHUNK: usize = 256;
+        var removed: usize = 0;
+        var offset: usize = 0;
+        while (offset < target_keys.len) {
+            const end = @min(offset + CHUNK, target_keys.len);
+            const batch = target_keys[offset..end];
+
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var tx = try self.store.begin(io, .{});
+                defer tx.deinit();
+                var rec = try self.loadInode(&tx, ino);
+                if (!self.isInodeVisible(rec)) return error.FileNotFound;
+                if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
+                if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
+
+                var batch_removed: usize = 0;
+                for (batch) |k| {
+                    var nbuf: [256]u8 = undefined;
+                    const full_name = try formatMetaXattrName(k, &nbuf);
+                    self.removeXattrInTx(&tx, ino, full_name) catch |err| {
+                        if (err == error.NoAttribute and remove_all) continue;
+                        return err;
+                    };
+                    batch_removed += 1;
+                }
+                rec.ctime_ns = nowNs();
+                try self.saveInode(&tx, ino, rec);
+                _ = tx.commit() catch |err| {
+                    if (isTransientTxErr(err) and attempt < 8) continue;
+                    return err;
+                };
+                removed += batch_removed;
+                break;
+            }
+            offset = end;
+        }
+        return removed;
+    }
+
+    /// Search files and directories across the namespace using a boolean metadata
+    /// query string (supports `AND`/`&&`, `OR`/`||`, `NOT`/`!`, `(...)`, `key:val`,
+    /// `key!=val`, wildcards `*`/`?`, numeric/lexicographic `<`/`<=`/`>`/`>=`, and
+    /// bare key existence). Enforces client backend visibility & RBAC scopes!
+    pub fn searchMeta(self: *PosixFs, io: Io, gpa: Allocator, query_str: []const u8, opts: SearchOptions) errors.Error!SearchResult {
+        const parsed = meta_query.parse(gpa, query_str) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidArgument,
+        };
+        defer parsed.deinit(gpa);
+        return self.searchMetaParsed(io, gpa, parsed.root, opts);
+    }
+
+    pub fn searchMetaParsed(self: *PosixFs, io: Io, gpa: Allocator, expr: *const meta_query.Expr, opts: SearchOptions) errors.Error!SearchResult {
+        try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, null);
+        self.lockTreeShared(io);
+        defer self.unlockTreeShared(io);
+
+        // Normalize optional path prefix and verify it exists when specified.
+        var scope_prefix_owned: ?[]u8 = null;
+        defer if (scope_prefix_owned) |sp| self.gpa.free(sp);
+        var scope_root_ino: u64 = keyspace.ROOT_INO;
+
+        if (opts.path_prefix) |raw_pfx| {
+            const trimmed = std.mem.trimEnd(u8, raw_pfx, "/");
+            const norm = if (trimmed.len == 0) "/" else trimmed;
+            if (norm[0] != '/') return error.InvalidArgument;
+            scope_prefix_owned = self.gpa.dupe(u8, norm) catch return error.OutOfMemory;
+            const st = try self.resolvePath(io, norm);
+            scope_root_ino = st.ino;
+        }
+        const scope_prefix: ?[]const u8 = scope_prefix_owned;
+
+        var tx = try self.store.begin(io, .{});
+        defer tx.deinit();
+
+        // 1. Evaluate boolean AST over TiKV inverted metadata indices using exact
+        //    De Morgan set algebra (zero universe scan unless top-level is inverted!).
+        var cand = try self.evalMetaExprInTx(&tx, expr);
+        defer cand.deinit(self.gpa);
+
+        var res: SearchResult = .{ .used_universe_scan = cand.inverted };
+        errdefer res.deinit(gpa);
+
+        // Lazy path lookup caches scoped to this search call.
+        var dir_path_cache: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+        defer {
+            var it = dir_path_cache.valueIterator();
+            while (it.next()) |v| self.gpa.free(v.*);
+            dir_path_cache.deinit(self.gpa);
+        }
+        var bfs_paths: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+        defer {
+            var it = bfs_paths.valueIterator();
+            while (it.next()) |v| self.gpa.free(v.*);
+            bfs_paths.deinit(self.gpa);
+        }
+        var bfs_built = false;
+
+        // 2. Materialize final candidate inode list.
+        var matched_inos: std.ArrayList(u64) = .empty;
+        defer matched_inos.deinit(self.gpa);
+
+        if (cand.inverted) {
+            // Top-level negation (e.g. `!archived:true` or `a:1 OR !b:2`):
+            // collect visible universe scoped to `scope_root_ino` and subtract `cand.inos`.
+            try self.buildSubtreePathMapInTx(&tx, scope_root_ino, scope_prefix orelse "/", &bfs_paths);
+            bfs_built = true;
+            var uit = bfs_paths.keyIterator();
+            while (uit.next()) |ino_ptr| {
+                const ino = ino_ptr.*;
+                if (!cand.inos.contains(ino)) {
+                    matched_inos.append(self.gpa, ino) catch return error.OutOfMemory;
+                }
+            }
+        } else {
+            var it = cand.inos.keyIterator();
+            while (it.next()) |ino_ptr| {
+                matched_inos.append(self.gpa, ino_ptr.*) catch return error.OutOfMemory;
+            }
+        }
+
+        // 3. Load inodes, enforce visibility/RBAC/type/path-prefix filters, and resolve paths.
+        for (matched_inos.items) |ino| {
+            const rec = self.loadInode(&tx, ino) catch continue;
+            if (rec.nlink == 0) continue;
+            if (!self.isInodeVisible(rec)) continue;
+            if (cand.inverted and self.isVirtualNamespaceIno(io, ino, rec)) continue;
+
+            const ftype = rec.mode & linux.S.IFMT;
+            switch (opts.file_type) {
+                .any => {},
+                .file => if (ftype != linux.S.IFREG) continue,
+                .dir => if (ftype != linux.S.IFDIR) continue,
+            }
+
+            const resolved_opt: ?[]u8 = if (bfs_paths.get(ino)) |p|
+                (gpa.dupe(u8, p) catch return error.OutOfMemory)
+            else
+                try self.resolveInodePathFastInTx(&tx, gpa, ino, rec, &dir_path_cache);
+
+            const path = resolved_opt orelse blk: {
+                if (!bfs_built) {
+                    try self.buildSubtreePathMapInTx(&tx, scope_root_ino, scope_prefix orelse "/", &bfs_paths);
+                    bfs_built = true;
+                }
+                const fp = bfs_paths.get(ino) orelse continue;
+                break :blk gpa.dupe(u8, fp) catch return error.OutOfMemory;
+            };
+            errdefer gpa.free(path);
+
+            if (scope_prefix) |sp| {
+                if (!pathWithinPrefix(path, sp)) {
+                    gpa.free(path);
+                    continue;
+                }
+            }
+
+            // Enforce per-path and per-backend RBAC read permission!
+            self.checkMountPerm(rbac.PERM_MOUNT_RO, path, if (rec.backend_id > 0) rec.backend_id else null) catch {
+                gpa.free(path);
+                continue;
+            };
+
+            res.hits.append(gpa, .{
+                .ino = ino,
+                .path = path,
+                .mode = rec.mode,
+                .size = rec.size,
+                .uid = rec.uid,
+                .gid = rec.gid,
+                .mtime_ns = rec.mtime_ns,
+                .backend_id = rec.backend_id,
+            }) catch {
+                gpa.free(path);
+                return error.OutOfMemory;
+            };
+        }
+
+        // Deterministic path ordering.
+        std.mem.sort(SearchHit, res.hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                return std.mem.order(u8, a.path, b.path) == .lt;
+            }
+        }.lessThan);
+
+        res.total_matched = res.hits.items.len;
+        if (opts.limit > 0 and res.hits.items.len > opts.limit) {
+            for (res.hits.items[opts.limit..]) |*dropped| dropped.deinit(gpa);
+            res.hits.shrinkRetainingCapacity(opts.limit);
+        }
+
+        if (opts.include_meta) {
+            for (res.hits.items) |*hit| {
+                hit.meta = try self.listMetaInTx(&tx, gpa, hit.ino);
+            }
+        }
+        return res;
+    }
+
+    fn pathWithinPrefix(path: []const u8, prefix: []const u8) bool {
+        if (std.mem.eql(u8, prefix, "/")) return true;
+        if (std.mem.eql(u8, path, prefix)) return true;
+        return path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
+    }
+
+    fn evalMetaExprInTx(self: *const PosixFs, tx: *store_mod.Tx, expr: *const meta_query.Expr) errors.Error!meta_query.CandidateSet {
+        return switch (expr.*) {
+            .pred => |p| self.evalMetaPredInTx(tx, p),
+            .not_op => |c| blk: {
+                var sub = try self.evalMetaExprInTx(tx, c);
+                sub.negate();
+                break :blk sub;
+            },
+            .and_op => |b| blk: {
+                var lhs = try self.evalMetaExprInTx(tx, b.lhs);
+                errdefer lhs.deinit(self.gpa);
+                // Short-circuit: empty positive set AND anything == empty positive set!
+                if (!lhs.inverted and lhs.inos.count() == 0) break :blk lhs;
+                var rhs = try self.evalMetaExprInTx(tx, b.rhs);
+                errdefer rhs.deinit(self.gpa);
+                break :blk meta_query.CandidateSet.combineAnd(self.gpa, &lhs, &rhs) catch return error.OutOfMemory;
+            },
+            .or_op => |b| blk: {
+                var lhs = try self.evalMetaExprInTx(tx, b.lhs);
+                errdefer lhs.deinit(self.gpa);
+                var rhs = try self.evalMetaExprInTx(tx, b.rhs);
+                errdefer rhs.deinit(self.gpa);
+                break :blk meta_query.CandidateSet.combineOr(self.gpa, &lhs, &rhs) catch return error.OutOfMemory;
+            },
+        };
+    }
+
+    fn evalMetaPredInTx(self: *const PosixFs, tx: *store_mod.Tx, pred: meta_query.Predicate) errors.Error!meta_query.CandidateSet {
+        var out: meta_query.CandidateSet = .{ .inverted = false };
+        errdefer out.deinit(self.gpa);
+
+        if (pred.op == .eq) {
+            const pfx = keyspace.metaKvIdxPrefix(self.ns_id, keyspace.metaKvHash64(pred.key, pred.value));
+            var end_buf: [14]u8 = undefined;
+            const end_k = keyspace.prefixEnd(&pfx, &end_buf).?;
+            var scan = try scanAllPrefixInTx(tx, self.gpa, &pfx, end_k, 1024);
+            defer scan.deinit(self.gpa);
+            for (scan.items.items) |kv| {
+                if (kv.key.len != @sizeOf(keyspace.MetaIdxKeyBuf)) continue;
+                const rec = keyspace.MetaIndexRecord.decode(kv.value) catch continue;
+                if (std.mem.eql(u8, rec.key, pred.key) and std.mem.eql(u8, rec.value, pred.value)) {
+                    const ino = std.mem.readInt(u64, kv.key[14..22], .big);
+                    out.inos.put(self.gpa, ino, {}) catch return error.OutOfMemory;
+                }
+            }
+            return out;
+        }
+
+        const pfx = keyspace.metaKeyIdxPrefix(self.ns_id, keyspace.metaKeyHash64(pred.key));
+        var end_buf: [14]u8 = undefined;
+        const end_k = keyspace.prefixEnd(&pfx, &end_buf).?;
+        var scan = try scanAllPrefixInTx(tx, self.gpa, &pfx, end_k, 1024);
+        defer scan.deinit(self.gpa);
+        for (scan.items.items) |kv| {
+            if (kv.key.len != @sizeOf(keyspace.MetaIdxKeyBuf)) continue;
+            const rec = keyspace.MetaIndexRecord.decode(kv.value) catch continue;
+            if (!std.mem.eql(u8, rec.key, pred.key)) continue;
+            if (meta_query.evalPredicate(pred, rec.value)) {
+                const ino = std.mem.readInt(u64, kv.key[14..22], .big);
+                out.inos.put(self.gpa, ino, {}) catch return error.OutOfMemory;
+            }
+        }
+        return out;
+    }
+
+    fn findDentryNameByChildInoInTx(self: *const PosixFs, tx: *store_mod.Tx, gpa: Allocator, parent_ino: u64, child_ino: u64) errors.Error!?[]u8 {
+        const dpfx = keyspace.dentryPrefix(self.ns_id, parent_ino);
+        var dend_buf: [16]u8 = undefined;
+        const dend = keyspace.prefixEnd(&dpfx, &dend_buf).?;
+        var scan = try scanAllPrefixInTx(tx, self.gpa, &dpfx, dend, 1024);
+        defer scan.deinit(self.gpa);
+        for (scan.items.items) |kv| {
+            const dec = keyspace.DentryRecord.decode(kv.value) catch continue;
+            if (dec.child_ino == child_ino) {
+                return gpa.dupe(u8, dec.name) catch return error.OutOfMemory;
+            }
+        }
+        return null;
+    }
+
+    fn resolveDirPathInTx(
+        self: *const PosixFs,
+        tx: *store_mod.Tx,
+        dir_ino: u64,
+        cache: *std.AutoHashMapUnmanaged(u64, []u8),
+    ) errors.Error!?[]const u8 {
+        if (dir_ino == keyspace.ROOT_INO) {
+            if (cache.get(keyspace.ROOT_INO)) |p| return p;
+            const dup = self.gpa.dupe(u8, "/") catch return error.OutOfMemory;
+            cache.put(self.gpa, keyspace.ROOT_INO, dup) catch {
+                self.gpa.free(dup);
+                return error.OutOfMemory;
+            };
+            return dup;
+        }
+        if (cache.get(dir_ino)) |p| return p;
+
+        // Walk up parent chain until ROOT_INO or a cached ancestor.
+        var chain_inos: std.ArrayList(u64) = .empty;
+        defer chain_inos.deinit(self.gpa);
+        var chain_names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (chain_names.items) |n| self.gpa.free(n);
+            chain_names.deinit(self.gpa);
+        }
+
+        var cur = dir_ino;
+        var base_path: []const u8 = "/";
+        var depth: usize = 0;
+        while (cur != keyspace.ROOT_INO) : (depth += 1) {
+            if (depth >= 256) return null;
+            if (cache.get(cur)) |cached| {
+                base_path = cached;
+                break;
+            }
+            const pbytes = self.getXattrInTx(tx, self.gpa, cur, XATTR_PARENT) catch return null;
+            defer self.gpa.free(pbytes);
+            if (pbytes.len != 8) return null;
+            const parent_ino = std.mem.readInt(u64, pbytes[0..8], .little);
+            const name = (try self.findDentryNameByChildInoInTx(tx, self.gpa, parent_ino, cur)) orelse return null;
+            chain_inos.append(self.gpa, cur) catch {
+                self.gpa.free(name);
+                return error.OutOfMemory;
+            };
+            chain_names.append(self.gpa, name) catch {
+                self.gpa.free(name);
+                return error.OutOfMemory;
+            };
+            cur = parent_ino;
+        }
+
+        var cur_path = self.gpa.dupe(u8, base_path) catch return error.OutOfMemory;
+        var i = chain_inos.items.len;
+        while (i > 0) {
+            i -= 1;
+            const next_path = self.joinPath(cur_path, chain_names.items[i]) catch |err| {
+                self.gpa.free(cur_path);
+                return err;
+            };
+            self.gpa.free(cur_path);
+            cur_path = next_path;
+            const cached_copy = self.gpa.dupe(u8, cur_path) catch {
+                self.gpa.free(cur_path);
+                return error.OutOfMemory;
+            };
+            cache.put(self.gpa, chain_inos.items[i], cached_copy) catch {
+                self.gpa.free(cached_copy);
+                self.gpa.free(cur_path);
+                return error.OutOfMemory;
+            };
+        }
+        self.gpa.free(cur_path);
+        return cache.get(dir_ino);
+    }
+
+    fn verifyPathPointsToInoInTx(self: *const PosixFs, tx: *store_mod.Tx, path: []const u8, target_ino: u64) errors.Error!bool {
+        if (std.mem.eql(u8, path, "/")) return target_ino == keyspace.ROOT_INO;
+        var cur: u64 = keyspace.ROOT_INO;
+        var it = std.mem.splitScalar(u8, std.mem.trim(u8, path, "/"), '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0) continue;
+            const dent = (try self.findDentry(tx, cur, seg)) orelse return false;
+            cur = dent.child_ino;
+        }
+        return cur == target_ino;
+    }
+
+    fn resolveInodePathFastInTx(
+        self: *const PosixFs,
+        tx: *store_mod.Tx,
+        gpa: Allocator,
+        ino: u64,
+        rec: keyspace.InodeRecord,
+        dir_cache: *std.AutoHashMapUnmanaged(u64, []u8),
+    ) errors.Error!?[]u8 {
+        if (ino == keyspace.ROOT_INO) return gpa.dupe(u8, "/") catch return error.OutOfMemory;
+        if ((rec.mode & linux.S.IFMT) == linux.S.IFDIR) {
+            const p = (try self.resolveDirPathInTx(tx, ino, dir_cache)) orelse return null;
+            return gpa.dupe(u8, p) catch return error.OutOfMemory;
+        }
+        if ((rec.mode & linux.S.IFMT) == linux.S.IFREG) {
+            if (try self.loadBindingRaw(tx, ino)) |raw_b| {
+                defer self.gpa.free(raw_b);
+                if (keyspace.BackendBinding.decode(raw_b)) |b| {
+                    if (b.desired_path.len > 0) {
+                        if (self.findBackendById(b.backend_id)) |be| {
+                            const cand = self.joinPath(be.config.mount_prefix, b.desired_path) catch return error.OutOfMemory;
+                            defer self.gpa.free(cand);
+                            if (try self.verifyPathPointsToInoInTx(tx, cand, ino)) {
+                                return gpa.dupe(u8, cand) catch return error.OutOfMemory;
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+        return null;
+    }
+
+    fn buildSubtreePathMapInTx(
+        self: *const PosixFs,
+        tx: *store_mod.Tx,
+        root_ino: u64,
+        root_path: []const u8,
+        out_map: *std.AutoHashMapUnmanaged(u64, []u8),
+    ) errors.Error!void {
+        const QueueItem = struct { ino: u64, path: []u8 };
+        var queue: std.ArrayList(QueueItem) = .empty;
+        defer {
+            for (queue.items) |q| self.gpa.free(q.path);
+            queue.deinit(self.gpa);
+        }
+
+        const root_rec = self.loadInode(tx, root_ino) catch return;
+        if (!self.isInodeVisible(root_rec)) return;
+        const root_dup = self.gpa.dupe(u8, root_path) catch return error.OutOfMemory;
+        if (!out_map.contains(root_ino)) {
+            out_map.put(self.gpa, root_ino, root_dup) catch {
+                self.gpa.free(root_dup);
+                return error.OutOfMemory;
+            };
+        } else {
+            self.gpa.free(root_dup);
+        }
+        if ((root_rec.mode & linux.S.IFMT) != linux.S.IFDIR) return;
+
+        const rq = self.gpa.dupe(u8, root_path) catch return error.OutOfMemory;
+        queue.append(self.gpa, .{ .ino = root_ino, .path = rq }) catch {
+            self.gpa.free(rq);
+            return error.OutOfMemory;
+        };
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const cur = queue.items[head];
+            const dpfx = keyspace.dentryPrefix(self.ns_id, cur.ino);
+            var dend_buf: [16]u8 = undefined;
+            const dend = keyspace.prefixEnd(&dpfx, &dend_buf).?;
+            var scan = try scanAllPrefixInTx(tx, self.gpa, &dpfx, dend, 1024);
+            defer scan.deinit(self.gpa);
+            for (scan.items.items) |kv| {
+                const dec = keyspace.DentryRecord.decode(kv.value) catch continue;
+                const child_rec = self.loadInode(tx, dec.child_ino) catch continue;
+                if (child_rec.nlink == 0 or !self.isInodeVisible(child_rec)) continue;
+                const child_path = self.joinPath(cur.path, dec.name) catch return error.OutOfMemory;
+                if (!out_map.contains(dec.child_ino)) {
+                    out_map.put(self.gpa, dec.child_ino, child_path) catch {
+                        self.gpa.free(child_path);
+                        return error.OutOfMemory;
+                    };
+                    if ((child_rec.mode & linux.S.IFMT) == linux.S.IFDIR) {
+                        const qcopy = self.gpa.dupe(u8, child_path) catch return error.OutOfMemory;
+                        queue.append(self.gpa, .{ .ino = dec.child_ino, .path = qcopy }) catch {
+                            self.gpa.free(qcopy);
+                            return error.OutOfMemory;
+                        };
+                    }
+                } else {
+                    self.gpa.free(child_path);
+                }
+            }
+        }
     }
 
     /// Decrement TiKV CoW refcount for `(backend_id, physical_key)` inside `tx`.
@@ -6513,4 +7276,245 @@ test "PosixFs federated namespace root is strictly read-only (EROFS) while sub-m
     try testing.expectEqual(@as(u32, 0o755), (try fs2.getattr(io, keyspace.ROOT_INO)).rec.mode & 0o7777);
     _ = try fs2.create(io, ctx, keyspace.ROOT_INO, "ok.txt", 0o100644, 0);
     _ = try fs2.mkdir(io, ctx, keyspace.ROOT_INO, "okdir", 0o755);
+}
+
+test "PosixFs: unlimited metadata key:value attributes (1500+ on files & dirs), boolean search, index hygiene & RBAC isolation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+    const fsck_mod = @import("fsck.zig");
+    const reconcile_mod = @import("../data/reconcile.zig");
+
+    var tmp1 = testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const local_root = try tmp1.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(local_root);
+    const nfs_root = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(nfs_root);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0xB4));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+    try cp.initCluster(io, kp, &.{}, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "local",
+        .mount_prefix = "/local",
+        .target = local_root,
+    }, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 2,
+        .kind = .mounted,
+        .name = "nfs",
+        .mount_prefix = "/nfs",
+        .target = nfs_root,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+
+    var fs = try PosixFs.init(gpa, kv.metaStore(), 1, 0xB401, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb1 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
+    try fs.attachBackend(bes.items[0], mb1.backend());
+    const mb2 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[1].target);
+    try fs.attachBackend(bes.items[1], mb2.backend());
+    try reconcile_mod.Reconciler.init(gpa, fs).ensureMountPrefixes(io);
+
+    const d_local = try fs.lookup(io, keyspace.ROOT_INO, "local");
+    const d_nfs = try fs.lookup(io, keyspace.ROOT_INO, "nfs");
+    const ctx: CallerCtx = .{ .uid = 1000, .gid = 1000, .pid = 1 };
+
+    // Virtual read-only root `/` refuses metadata writes.
+    try testing.expectError(error.ReadOnlyFileSystem, fs.setMetaBatch(io, keyspace.ROOT_INO, &.{.{ .key = "k", .value = "v" }}));
+
+    // Create directories and files across both backends.
+    const dir_exp = try fs.mkdir(io, ctx, d_nfs.ino, "datasets", 0o755);
+    const f_local = try fs.create(io, ctx, d_local.ino, "weights.safetensors", 0o100644, 0);
+    const f_nfs1 = try fs.create(io, ctx, dir_exp.ino, "train.parquet", 0o100644, 0);
+    const f_nfs2 = try fs.create(io, ctx, dir_exp.ino, "archive.parquet", 0o100644, 0);
+
+    try fs.setMetaBatch(io, dir_exp.ino, &.{
+        .{ .key = "project", .value = "apollo" },
+        .{ .key = "kind", .value = "dataset" },
+        .{ .key = "tier", .value = "warm" },
+    });
+    try fs.setMetaBatch(io, f_local.ino, &.{
+        .{ .key = "project", .value = "apollo" },
+        .{ .key = "tier", .value = "hot" },
+        .{ .key = "score", .value = "98" },
+        .{ .key = "format", .value = "safetensors" },
+    });
+    try fs.setMetaBatch(io, f_nfs1.ino, &.{
+        .{ .key = "project", .value = "apollo" },
+        .{ .key = "tier", .value = "hot" },
+        .{ .key = "score", .value = "85" },
+        .{ .key = "format", .value = "parquet" },
+    });
+    // Also test raw POSIX `setxattr("user.dgfs.meta.*", ...)` seamlessly populates the search index!
+    try fs.setxattr(io, f_nfs2.ino, "user.dgfs.meta.project", "apollo", 0);
+    try fs.setxattr(io, f_nfs2.ino, "user.dgfs.meta.tier", "cold", 0);
+    try fs.setxattr(io, f_nfs2.ino, "user.dgfs.meta.archived", "true", 0);
+    try fs.setxattr(io, f_nfs2.ino, "user.dgfs.meta.score", "15", 0);
+
+    // 1. Boolean AND + NOT (indexed — ZERO universe scan!)
+    {
+        var r = try fs.searchMeta(io, gpa, "project:apollo AND (tier:hot OR tier:warm) AND !archived:true", .{ .include_meta = true });
+        defer r.deinit(gpa);
+        try testing.expect(!r.used_universe_scan);
+        try testing.expectEqual(@as(usize, 3), r.hits.items.len);
+        try testing.expectEqualStrings("/local/weights.safetensors", r.hits.items[0].path);
+        try testing.expectEqualStrings("/nfs/datasets", r.hits.items[1].path);
+        try testing.expectEqualStrings("/nfs/datasets/train.parquet", r.hits.items[2].path);
+        try testing.expect(r.hits.items[0].meta.items.len == 4);
+    }
+
+    // 2. Numeric range + wildcard + `--type file` + `--path /nfs`
+    {
+        var r = try fs.searchMeta(io, gpa, "score>=80 AND format:*quet", .{
+            .path_prefix = "/nfs",
+            .file_type = .file,
+        });
+        defer r.deinit(gpa);
+        try testing.expect(!r.used_universe_scan);
+        try testing.expectEqual(@as(usize, 1), r.hits.items.len);
+        try testing.expectEqualStrings("/nfs/datasets/train.parquet", r.hits.items[0].path);
+    }
+
+    // 3. `--type dir` matches directory metadata!
+    {
+        var r = try fs.searchMeta(io, gpa, "project:apollo AND kind:dataset", .{ .file_type = .dir });
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), r.hits.items.len);
+        try testing.expectEqualStrings("/nfs/datasets", r.hits.items[0].path);
+    }
+
+    // 4. Top-level negation (`!archived`) uses scoped universe scan & excludes archived file + virtual root `/`.
+    {
+        var r = try fs.searchMeta(io, gpa, "!archived", .{ .path_prefix = "/nfs/datasets" });
+        defer r.deinit(gpa);
+        try testing.expect(r.used_universe_scan);
+        try testing.expectEqual(@as(usize, 2), r.hits.items.len);
+        try testing.expectEqualStrings("/nfs/datasets", r.hits.items[0].path);
+        try testing.expectEqualStrings("/nfs/datasets/train.parquet", r.hits.items[1].path);
+    }
+
+    // 5. Overwriting a key removes old `meta_kv_idx` entry (zero stale matches!).
+    try fs.setMetaBatch(io, f_nfs1.ino, &.{.{ .key = "tier", .value = "warm" }});
+    {
+        var r = try fs.searchMeta(io, gpa, "tier:hot", .{ .path_prefix = "/nfs" });
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), r.hits.items.len);
+    }
+
+    // 6. Client 2 without `/local` attached NEVER discovers `/local` files (RBAC & backend visibility isolation!).
+    {
+        const pol2 = try cp.loadVerifiedPolicy(io, 1, now);
+        var bes2 = try cp.loadVerifiedBackends(io, &pol2, now);
+        defer bes2.deinit(gpa);
+        bes2.items[0].deinit(gpa);
+        var fs2 = try PosixFs.init(gpa, kv.metaStore(), 1, 0xB402, rbac.ROOT_ADMIN_ID, pol2);
+        defer fs2.deinit();
+        const mb2_c2 = try backend_mod.mounted.MountedBackend.open(gpa, bes2.items[1].target);
+        try fs2.attachBackend(bes2.items[1], mb2_c2.backend());
+
+        var r_pos = try fs2.searchMeta(io, gpa, "project:apollo", .{});
+        defer r_pos.deinit(gpa);
+        for (r_pos.hits.items) |h| {
+            try testing.expect(!std.mem.startsWith(u8, h.path, "/local"));
+        }
+        try testing.expectEqual(@as(usize, 3), r_pos.hits.items.len);
+
+        var r_neg = try fs2.searchMeta(io, gpa, "!archived:true", .{});
+        defer r_neg.deinit(gpa);
+        for (r_neg.hits.items) |h| {
+            try testing.expect(!std.mem.startsWith(u8, h.path, "/local"));
+        }
+    }
+
+    // 7. Unlimited metadata stress test: 1,500 distinct key:value attributes on BOTH a file AND a directory!
+    //    (Exceeds old 256/1024 single-page scan limits!)
+    const f_many = try fs.create(io, ctx, d_nfs.ino, "many_attrs.bin", 0o100644, 0);
+    const d_many = try fs.mkdir(io, ctx, d_nfs.ino, "many_dir", 0o755);
+    const N_ATTRS: usize = 1500;
+    var key_bufs = try gpa.alloc([]u8, N_ATTRS);
+    defer {
+        for (key_bufs) |kb| gpa.free(kb);
+        gpa.free(key_bufs);
+    }
+    var val_bufs = try gpa.alloc([]u8, N_ATTRS);
+    defer {
+        for (val_bufs) |vb| gpa.free(vb);
+        gpa.free(val_bufs);
+    }
+    var pairs = try gpa.alloc(MetaPair, N_ATTRS);
+    defer gpa.free(pairs);
+    for (0..N_ATTRS) |i| {
+        key_bufs[i] = try std.fmt.allocPrint(gpa, "attr_{d:0>4}", .{i});
+        val_bufs[i] = try std.fmt.allocPrint(gpa, "val_{d:0>4}", .{i});
+        pairs[i] = .{ .key = key_bufs[i], .value = val_bufs[i] };
+    }
+    try fs.setMetaBatch(io, f_many.ino, pairs);
+    try fs.setMetaBatch(io, d_many.ino, pairs);
+
+    var list_f = try fs.listMeta(io, gpa, f_many.ino);
+    defer {
+        for (list_f.items) |x| x.deinit(gpa);
+        list_f.deinit(gpa);
+    }
+    try testing.expectEqual(N_ATTRS, list_f.items.len);
+    try testing.expectEqualStrings("attr_0000", list_f.items[0].name);
+    try testing.expectEqualStrings("attr_1499", list_f.items[N_ATTRS - 1].name);
+
+    var list_d = try fs.listMeta(io, gpa, d_many.ino);
+    defer {
+        for (list_d.items) |x| x.deinit(gpa);
+        list_d.deinit(gpa);
+    }
+    try testing.expectEqual(N_ATTRS, list_d.items.len);
+
+    // Search hits attribute #1499 on BOTH file and directory!
+    {
+        var r = try fs.searchMeta(io, gpa, "attr_1499:val_1499 AND attr_0000:val_0000", .{});
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(usize, 2), r.hits.items.len);
+    }
+
+    // `fsck` verifies 100% of xattrs & inverted indices are clean!
+    const checker = fsck_mod.Fsck.init(gpa, fs);
+    const rep_before = try checker.run(io, false);
+    try testing.expect(rep_before.isClean());
+    try testing.expect(rep_before.meta_idx_checked >= N_ATTRS * 4);
+
+    // Unlink file & rmdir dir with 1,500 attrs each -> ALL index keys cleaned atomically!
+    try fs.unlink(io, d_nfs.ino, "many_attrs.bin");
+    try fs.rmdir(io, d_nfs.ino, "many_dir");
+    {
+        var r = try fs.searchMeta(io, gpa, "attr_1499:val_1499", .{});
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), r.hits.items.len);
+    }
+    const rep_after = try checker.run(io, false);
+    try testing.expect(rep_after.isClean());
+
+    // Inject a stale index entry -> fsck detects & --repair cleans it!
+    {
+        var stx = try kv.metaStore().begin(io, .{});
+        defer stx.deinit();
+        const ghost_k = keyspace.metaKeyIdxKey(1, keyspace.metaKeyHash64("ghost"), 999999);
+        const enc = try (keyspace.MetaIndexRecord{ .key = "ghost", .value = "1" }).encodeAlloc(gpa);
+        defer gpa.free(enc);
+        try stx.put(&ghost_k, enc);
+        _ = try stx.commit();
+    }
+    const rep_corrupt = try checker.run(io, false);
+    try testing.expectEqual(@as(u64, 1), rep_corrupt.meta_idx_anomalies);
+    const rep_fixed = try checker.run(io, true);
+    try testing.expectEqual(@as(u64, 1), rep_fixed.repairs_applied);
+    try testing.expect((try checker.run(io, false)).isClean());
 }

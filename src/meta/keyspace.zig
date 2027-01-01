@@ -24,6 +24,9 @@ pub const ROOT_INO: u64 = 1;
 pub const MAX_NAME_LEN: usize = 255;
 pub const MAX_PATH_LEN: usize = 4096;
 pub const MAX_ETAG_LEN: usize = 128;
+pub const META_XATTR_PREFIX = "user.dgfs.meta.";
+pub const MAX_META_KEY_LEN: usize = 240; // 15B prefix + 240B key = 255B Linux XATTR_NAME_MAX
+pub const MAX_META_VAL_LEN: usize = 65536;
 
 pub const DOMAIN_CONTROL: u8 = 0x01;
 pub const DOMAIN_SLOT: u8 = 0x02;
@@ -41,6 +44,8 @@ pub const ControlTag = enum(u8) {
     materialize_q = 0x0A,
     rbac_policy = 0x0B,
     cow_ref = 0x0C,
+    meta_key_idx = 0x0D,
+    meta_kv_idx = 0x0E,
 };
 
 pub const SlotKind = enum(u8) {
@@ -116,6 +121,8 @@ pub const OrphanKeyBuf = [14]u8;
 pub const MaterializeKeyBuf = [14]u8;
 pub const RevPathKeyBuf = [18]u8;
 pub const CowRefKeyBuf = [18]u8;
+pub const MetaIdxPrefixBuf = [14]u8;
+pub const MetaIdxKeyBuf = [22]u8;
 
 fn writeSlotHeader(buf: []u8, ns_id: u32, slot: u16, kind: SlotKind) void {
     std.mem.writeInt(u32, buf[0..4], ns_id, .big);
@@ -270,6 +277,66 @@ pub fn cowRefKey(ns_id: u32, backend_id: u32, path_hash64: u64) CowRefKeyBuf {
     writeControlHeader(&buf, ns_id, .cow_ref);
     std.mem.writeInt(u32, buf[6..10], backend_id, .big);
     std.mem.writeInt(u64, buf[10..18], path_hash64, .big);
+    return buf;
+}
+
+/// Deterministic 64-bit hash of a user metadata attribute key.
+pub fn metaKeyHash64(key: []const u8) u64 {
+    return checksum.hash64(key);
+}
+
+/// Domain-separated 64-bit hash of `(key, value)` (`key || 0x00 || value`).
+pub fn metaKvHash64(key: []const u8, val: []const u8) u64 {
+    var h = checksum.Hasher.init();
+    h.update(key);
+    h.update(&.{0x00});
+    h.update(val);
+    return h.finalLow64();
+}
+
+/// Inverted metadata key index prefix: `ns_id || 0x01 || 0x0D || key_hash64`.
+pub fn metaKeyIdxPrefix(ns_id: u32, key_hash64: u64) MetaIdxPrefixBuf {
+    var buf: MetaIdxPrefixBuf = undefined;
+    writeControlHeader(&buf, ns_id, .meta_key_idx);
+    std.mem.writeInt(u64, buf[6..14], key_hash64, .big);
+    return buf;
+}
+
+/// Inverted metadata key index entry: `ns_id || 0x01 || 0x0D || key_hash64 || ino_be`.
+pub fn metaKeyIdxKey(ns_id: u32, key_hash64: u64, ino: u64) MetaIdxKeyBuf {
+    var buf: MetaIdxKeyBuf = undefined;
+    writeControlHeader(&buf, ns_id, .meta_key_idx);
+    std.mem.writeInt(u64, buf[6..14], key_hash64, .big);
+    std.mem.writeInt(u64, buf[14..22], ino, .big);
+    return buf;
+}
+
+/// Inverted metadata exact `(key, value)` index prefix: `ns_id || 0x01 || 0x0E || kv_hash64`.
+pub fn metaKvIdxPrefix(ns_id: u32, kv_hash64: u64) MetaIdxPrefixBuf {
+    var buf: MetaIdxPrefixBuf = undefined;
+    writeControlHeader(&buf, ns_id, .meta_kv_idx);
+    std.mem.writeInt(u64, buf[6..14], kv_hash64, .big);
+    return buf;
+}
+
+/// Inverted metadata exact `(key, value)` index entry: `ns_id || 0x01 || 0x0E || kv_hash64 || ino_be`.
+pub fn metaKvIdxKey(ns_id: u32, kv_hash64: u64, ino: u64) MetaIdxKeyBuf {
+    var buf: MetaIdxKeyBuf = undefined;
+    writeControlHeader(&buf, ns_id, .meta_kv_idx);
+    std.mem.writeInt(u64, buf[6..14], kv_hash64, .big);
+    std.mem.writeInt(u64, buf[14..22], ino, .big);
+    return buf;
+}
+
+pub fn metaKeyIdxAllPrefix(ns_id: u32) [6]u8 {
+    var buf: [6]u8 = undefined;
+    writeControlHeader(&buf, ns_id, .meta_key_idx);
+    return buf;
+}
+
+pub fn metaKvIdxAllPrefix(ns_id: u32) [6]u8 {
+    var buf: [6]u8 = undefined;
+    writeControlHeader(&buf, ns_id, .meta_kv_idx);
     return buf;
 }
 
@@ -661,6 +728,64 @@ pub const SlotLeaseRecord = struct {
     }
 };
 
+/// Canonical value stored under `ControlTag.meta_key_idx` / `meta_kv_idx`:
+/// carries exact `(key, value)` strings for collision-proof verification and
+/// fast single-scan wildcard / numeric comparisons without fetching inodes.
+pub const MetaIndexRecord = struct {
+    key: []const u8,
+    value: []const u8,
+
+    pub const WireHeader = extern struct {
+        version: u8,
+        reserved0: u8,
+        key_len_le: [2]u8,
+        val_len_le: [4]u8,
+        csum_le: [8]u8,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(WireHeader) == 16);
+        std.debug.assert(@offsetOf(WireHeader, "csum_le") == 8);
+    }
+
+    pub fn encodeAlloc(self: MetaIndexRecord, gpa: std.mem.Allocator) (std.mem.Allocator.Error || DecodeError)![]u8 {
+        if (self.key.len == 0 or self.key.len > MAX_META_KEY_LEN or self.value.len > MAX_META_VAL_LEN) {
+            return error.NameTooLong;
+        }
+        const total = @sizeOf(WireHeader) + self.key.len + self.value.len;
+        const buf = try gpa.alloc(u8, total);
+        const hdr: WireHeader = .{
+            .version = RECORD_VERSION,
+            .reserved0 = 0,
+            .key_len_le = intToLe(u16, @intCast(self.key.len)),
+            .val_len_le = intToLe(u32, @intCast(self.value.len)),
+            .csum_le = @splat(0),
+        };
+        @memcpy(buf[0..@sizeOf(WireHeader)], std.mem.asBytes(&hdr));
+        @memcpy(buf[@sizeOf(WireHeader)..][0..self.key.len], self.key);
+        @memcpy(buf[@sizeOf(WireHeader) + self.key.len ..][0..self.value.len], self.value);
+        checksum.stamp(buf, @offsetOf(WireHeader, "csum_le"));
+        return buf;
+    }
+
+    pub fn decode(bytes: []const u8) DecodeError!MetaIndexRecord {
+        if (bytes.len < @sizeOf(WireHeader)) return error.Truncated;
+        if (!checksum.verify(bytes, @offsetOf(WireHeader, "csum_le"))) return error.ChecksumMismatch;
+        var hdr: WireHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(WireHeader)]);
+        if (hdr.version != RECORD_VERSION) return error.UnsupportedVersion;
+        if (hdr.reserved0 != 0) return error.InvalidEnum;
+        const klen: usize = leToInt(u16, hdr.key_len_le);
+        const vlen: usize = leToInt(u32, hdr.val_len_le);
+        if (klen == 0 or klen > MAX_META_KEY_LEN or vlen > MAX_META_VAL_LEN) return error.NameTooLong;
+        if (@sizeOf(WireHeader) + klen + vlen != bytes.len) return error.TrailingBytes;
+        return .{
+            .key = bytes[@sizeOf(WireHeader)..][0..klen],
+            .value = bytes[@sizeOf(WireHeader) + klen ..][0..vlen],
+        };
+    }
+};
+
 fn intToLe(comptime T: type, v: T) [@sizeOf(T)]u8 {
     var out: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &out, v, .little);
@@ -755,6 +880,15 @@ test "inode, dentry, backend binding, and slot lease codecs round-trip and catch
     const lrec: SlotLeaseRecord = .{ .state = .leased, .holder_member_id = 77, .generation = 3, .expiry_ts_ns = 99999, .cursor_floor = 42 };
     lrec.encode(&lbuf);
     try testing.expectEqual(lrec, try SlotLeaseRecord.decode(&lbuf));
+
+    const mrec: MetaIndexRecord = .{ .key = "project", .value = "apollo-v2" };
+    const mbuf = try mrec.encodeAlloc(testing.allocator);
+    defer testing.allocator.free(mbuf);
+    const mdec = try MetaIndexRecord.decode(mbuf);
+    try testing.expectEqualStrings("project", mdec.key);
+    try testing.expectEqualStrings("apollo-v2", mdec.value);
+    mbuf[17] ^= 0x01;
+    try testing.expectError(error.ChecksumMismatch, MetaIndexRecord.decode(mbuf));
 }
 
 fn keyspaceDecodersFuzz(_: void, smith: *std.testing.Smith) !void {
@@ -765,6 +899,7 @@ fn keyspaceDecodersFuzz(_: void, smith: *std.testing.Smith) !void {
     _ = DentryRecord.decode(input) catch {};
     _ = BackendBinding.decode(input) catch {};
     _ = SlotLeaseRecord.decode(input) catch {};
+    _ = MetaIndexRecord.decode(input) catch {};
 }
 
 test "fuzz: keyspace record decoders are total on arbitrary bytes" {

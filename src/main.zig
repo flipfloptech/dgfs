@@ -79,6 +79,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, verb, "status")) break :blk cmdStatus(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "bench")) break :blk cmdBench(gpa, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "clone")) break :blk cmdClone(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "meta")) break :blk cmdMeta(gpa, io, rest, stdout, stderr);
+        if (std.mem.eql(u8, verb, "search") or std.mem.eql(u8, verb, "find")) break :blk cmdSearch(gpa, io, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "mount")) break :blk cmdMount(gpa, io, init.environ_map, rest, stdout, stderr);
         if (std.mem.eql(u8, verb, "materialize")) break :blk cmdMaterialize(gpa, io, init.environ_map, rest, stdout, stderr);
         try stderr.print("Error: unknown command '{s}'\n\n", .{verb});
@@ -347,7 +349,20 @@ fn attachVerifiedBackends(
     overrides: []const gfs.backend.identity.LocalMapOverride,
     principal_id: u64,
     enforce_principal_scope: bool,
-    stderr: *std.Io.Writer,
+    stderr: ?*std.Io.Writer,
+) !void {
+    return attachVerifiedBackendsEx(gpa, fs, bes, overrides, principal_id, enforce_principal_scope, false, stderr);
+}
+
+fn attachVerifiedBackendsEx(
+    gpa: std.mem.Allocator,
+    fs: *gfs.fs.PosixFs,
+    bes: *std.ArrayList(gfs.backend.OwnedBackendConfig),
+    overrides: []const gfs.backend.identity.LocalMapOverride,
+    principal_id: u64,
+    enforce_principal_scope: bool,
+    metadata_only: bool,
+    stderr: ?*std.Io.Writer,
 ) !void {
     var mount_tbl = gfs.backend.identity.readSystemMountTable(gpa) catch gfs.backend.identity.MountTable{};
     defer mount_tbl.deinit(gpa);
@@ -362,7 +377,7 @@ fn attachVerifiedBackends(
         if (enforce_principal_scope) {
             if (fs.policy.findPrincipal(principal_id)) |pr| {
                 if (!pr.allowsBackend(cfg.backend_id)) {
-                    try stderr.print("Info: skipping backend id={d} ({s}) — outside principal {d} RBAC scope\n", .{ cfg.backend_id, cfg.name, principal_id });
+                    if (stderr) |w| try w.print("Info: skipping backend id={d} ({s}) — outside principal {d} RBAC scope\n", .{ cfg.backend_id, cfg.name, principal_id });
                     cfg.deinit(gpa);
                     continue;
                 }
@@ -376,7 +391,7 @@ fn attachVerifiedBackends(
                 };
                 switch (outcome) {
                     .not_present => {
-                        try stderr.print("Info: skipping mounted backend id={d} ({s}) — no locally mounted volume matched uuid/source on this node\n", .{
+                        if (stderr) |w| try w.print("Info: skipping mounted backend id={d} ({s}) — no locally mounted volume matched uuid/source on this node\n", .{
                             cfg.backend_id,
                             cfg.name,
                         });
@@ -386,7 +401,7 @@ fn attachVerifiedBackends(
                     .attached => |res| {
                         defer res.deinit(gpa);
                         const mb = gfs.backend.mounted.MountedBackend.open(gpa, res.local_path) catch |err| {
-                            try stderr.print("Info: skipping mounted backend id={d} ({s}) at '{s}' ({s})\n", .{
+                            if (stderr) |w| try w.print("Info: skipping mounted backend id={d} ({s}) at '{s}' ({s})\n", .{
                                 cfg.backend_id,
                                 cfg.name,
                                 res.local_path,
@@ -396,7 +411,7 @@ fn attachVerifiedBackends(
                             continue;
                         };
                         if (res.method != .default_target) {
-                            try stderr.print("Info: attached backend id={d} ({s}) at '{s}' via {s}\n", .{
+                            if (stderr) |w| try w.print("Info: attached backend id={d} ({s}) at '{s}' via {s}\n", .{
                                 cfg.backend_id,
                                 cfg.name,
                                 res.local_path,
@@ -417,7 +432,10 @@ fn attachVerifiedBackends(
             },
             .s3 => blk: {
                 const creds = (if (cfg.cred_ref.len > 0)
-                    gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref)
+                    gfs.backend.s3.Credentials.loadFile(gpa, cfg.cred_ref) catch |err| if (metadata_only)
+                        gfs.backend.s3.Credentials.fromLiteral(gpa, "", "")
+                    else
+                        return err
                 else
                     gfs.backend.s3.Credentials.fromLiteral(gpa, "rustfsadmin", "rustfsadmin")) catch |err| {
                     cfg.deinit(gpa);
@@ -432,7 +450,7 @@ fn attachVerifiedBackends(
         };
         try fs.attachBackend(cfg, driver);
     }
-    try stderr.flush();
+    if (stderr) |w| try w.flush();
 }
 
 fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
@@ -1229,18 +1247,20 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
 
     const checker = gfs.fs.Fsck.init(gpa, fs);
     const rep = try checker.run(io, repair);
-    try stdout.print("fsck clean={} inodes={d} dentries={d} bindings={d} quotas={d} issues(dangling={d} nlink={d} orphan={d} binding={d} mat_q={d} quota={d}) repairs={d}\n", .{
+    try stdout.print("fsck clean={} inodes={d} dentries={d} bindings={d} quotas={d} meta_idx={d} issues(dangling={d} nlink={d} orphan={d} binding={d} mat_q={d} quota={d} meta_idx={d}) repairs={d}\n", .{
         rep.isClean(),
         rep.inodes_checked,
         rep.dentries_checked,
         rep.bindings_checked,
         rep.quotas_checked,
+        rep.meta_idx_checked,
         rep.dangling_dentries,
         rep.nlink_mismatches,
         rep.orphan_anomalies,
         rep.binding_anomalies,
         rep.materialize_q_anomalies,
         rep.quota_mismatches,
+        rep.meta_idx_anomalies,
         rep.repairs_applied,
     });
     try stdout.flush();
@@ -1445,6 +1465,507 @@ fn cmdClone(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout
     try stdout.print("Cloned {s} -> {s} (ino={d}, size={d} B, {d} us)\n", .{ src_path, dst_path, res.ino, res.rec.size, dt_us });
 }
 
+fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20) {
+                try w.print("\\u{x:0>4}", .{c});
+            } else {
+                try w.writeByte(c);
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn formatHumanSize(bytes: u64, buf: *[32]u8) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+    var val: f64 = @floatFromInt(bytes);
+    var u: usize = 0;
+    while (val >= 1024.0 and u + 1 < units.len) {
+        val /= 1024.0;
+        u += 1;
+    }
+    return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ val, units[u] }) catch "?";
+}
+
+fn splitMetaPair(raw: []const u8) ?gfs.fs.posix.MetaPair {
+    var split_at: ?usize = null;
+    for (raw, 0..) |c, i| {
+        if (c == ':' or c == '=') {
+            split_at = i;
+            break;
+        }
+    }
+    const idx = split_at orelse return null;
+    if (idx == 0) return null;
+    return .{ .key = raw[0..idx], .value = raw[idx + 1 ..] };
+}
+
+fn formatDisplayPath(gpa: std.mem.Allocator, mount_root: ?[]const u8, logical: []const u8) ![]u8 {
+    if (mount_root) |root| {
+        const trim_root = std.mem.trimEnd(u8, root, "/");
+        if (std.mem.eql(u8, logical, "/")) return gpa.dupe(u8, if (trim_root.len == 0) "/" else trim_root);
+        return std.fmt.allocPrint(gpa, "{s}{s}", .{ trim_root, logical });
+    }
+    return gpa.dupe(u8, logical);
+}
+
+fn printMetaUsage(w: *std.Io.Writer) !void {
+    try w.writeAll(
+        \\Usage:
+        \\  dgfs meta set  <path> <key:value> [key2:value2 ...]
+        \\  dgfs meta get  <path> [key ...] [--json]
+        \\  dgfs meta list <path> [--json]               (alias: ls)
+        \\  dgfs meta rm   <path> <key ...> | --all      (aliases: del, unset)
+        \\
+        \\Optional cluster flags (auto-discovered from <mount>/.config when inside a mount):
+        \\  --pd <ip:port> --cluster-pubkey <hex> [--ns <id>] [--principal-id <id>]
+        \\
+    );
+}
+
+fn printSearchUsage(w: *std.Io.Writer) !void {
+    try w.writeAll(
+        \\Usage:
+        \\  dgfs search [options] <query...>             (alias: find)
+        \\
+        \\Options:
+        \\  -p, --path <dir>            Scope search to a directory subtree
+        \\  -t, --type <file|dir|any>   Filter by entry type (default: any)
+        \\  -n, --limit <N>             Maximum number of results to display
+        \\  -m, --show-meta             Display metadata key:value attributes per match
+        \\  -q, --paths-only            Print one path per line (for pipes/xargs)
+        \\      --json                  Emit machine-readable JSON output
+        \\
+        \\Query syntax:
+        \\  key:value, key=value        Exact match (supports * and ? wildcards)
+        \\  key!=value, key!:value      Negated match
+        \\  key>N, key>=N, key<N, <=N   Numeric (int/float) or lexicographic compare
+        \\  key                         Attribute existence check
+        \\  AND / && / <space>          Logical AND (implicit between adjacent terms)
+        \\  OR  / ||                    Logical OR
+        \\  NOT / !                     Logical NOT
+        \\  ( ... )                     Arbitrary boolean grouping
+        \\
+        \\Examples:
+        \\  dgfs search 'project:apollo AND (tier:hot OR tier:warm) AND !archived:true'
+        \\  dgfs search 'score>=90 format:*.parquet !deprecated' --path /mnt/dgfs/nfs -m
+        \\
+    );
+}
+
+fn cmdMeta(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
+        try printMetaUsage(if (args.len == 0) stderr else stdout);
+        if (args.len == 0) return error.InvalidArgument;
+        return;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+
+    const is_set = std.mem.eql(u8, sub, "set");
+    const is_get = std.mem.eql(u8, sub, "get");
+    const is_list = std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls");
+    const is_rm = std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "del") or std.mem.eql(u8, sub, "unset");
+    if (!is_set and !is_get and !is_list and !is_rm) {
+        try stderr.print("Error: unknown meta subcommand '{s}'\n\n", .{sub});
+        try printMetaUsage(stderr);
+        return error.InvalidArgument;
+    }
+
+    var json_out = false;
+    var remove_all = false;
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(gpa);
+
+    var i: usize = 0;
+    var end_flags = false;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (!end_flags) {
+            if (std.mem.eql(u8, a, "--")) {
+                end_flags = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+                try printMetaUsage(stdout);
+                return;
+            }
+            if (std.mem.eql(u8, a, "--json")) {
+                json_out = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--all")) {
+                remove_all = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--pd") or std.mem.eql(u8, a, "--cluster-pubkey") or
+                std.mem.eql(u8, a, "--ns") or std.mem.eql(u8, a, "--principal-id") or
+                std.mem.eql(u8, a, "--map"))
+            {
+                if (i + 1 >= rest.len) return error.InvalidArgument;
+                i += 1;
+                continue;
+            }
+        }
+        try pos.append(gpa, a);
+    }
+
+    if (pos.items.len == 0) {
+        try printMetaUsage(stderr);
+        return error.InvalidArgument;
+    }
+    const raw_path = pos.items[0];
+    const tail = pos.items[1..];
+
+    const conn = resolveClusterConn(gpa, rest, raw_path) catch {
+        try stderr.writeAll("Error: could not locate <mount>/.config from path or cwd — pass --pd <ip:port> --cluster-pubkey <hex> or run inside a mounted dgfs tree.\n");
+        return error.InvalidArgument;
+    };
+    defer conn.deinit(gpa);
+    const root_pk = try hexDecode32(conn.pk_hex);
+
+    const logical_path = try toLogicalPath(gpa, conn.mount_root, raw_path);
+    defer gpa.free(logical_path);
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, conn.pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), conn.ns_id, root_pk);
+    const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+    defer bes.deinit(gpa);
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), conn.ns_id, 0xD6F5_5700_0001, conn.principal_id, pol);
+    defer fs.deinit();
+    var map_overrides = try parseMapOverrides(gpa, rest);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackendsEx(gpa, fs, &bes, map_overrides.items, conn.principal_id, true, true, null);
+
+    const st = try fs.resolvePath(io, logical_path);
+
+    if (is_set) {
+        if (tail.len == 0) {
+            try stderr.writeAll("Usage: dgfs meta set <path> <key:value> [key2:value2 ...]\n");
+            return error.InvalidArgument;
+        }
+        var pairs: std.ArrayList(gfs.fs.posix.MetaPair) = .empty;
+        defer pairs.deinit(gpa);
+        for (tail) |arg| {
+            const p = splitMetaPair(arg) orelse {
+                try stderr.print("Error: invalid metadata pair '{s}' (expected key:value)\n", .{arg});
+                return error.InvalidArgument;
+            };
+            try pairs.append(gpa, p);
+        }
+        try fs.setMetaBatch(io, st.ino, pairs.items);
+        try stdout.print("Set {d} attribute(s) on {s}\n", .{ pairs.items.len, logical_path });
+        return;
+    }
+
+    if (is_rm) {
+        if (!remove_all and tail.len == 0) {
+            try stderr.writeAll("Usage: dgfs meta rm <path> <key ...> | --all\n");
+            return error.InvalidArgument;
+        }
+        const removed = try fs.removeMetaBatch(io, st.ino, tail, remove_all);
+        try stdout.print("Removed {d} attribute(s) from {s}\n", .{ removed, logical_path });
+        return;
+    }
+
+    if (is_get and tail.len > 0) {
+        if (tail.len == 1 and !json_out) {
+            const val = try fs.getMeta(io, gpa, st.ino, tail[0]);
+            defer gpa.free(val);
+            try stdout.print("{s}\n", .{val});
+            return;
+        }
+        if (json_out) {
+            try stdout.writeAll("{\"path\":");
+            try writeJsonString(stdout, logical_path);
+            try stdout.print(",\"ino\":{d},\"attributes\":{{", .{st.ino});
+            for (tail, 0..) |k, ki| {
+                const val = try fs.getMeta(io, gpa, st.ino, k);
+                defer gpa.free(val);
+                if (ki > 0) try stdout.writeByte(',');
+                try writeJsonString(stdout, k);
+                try stdout.writeByte(':');
+                try writeJsonString(stdout, val);
+            }
+            try stdout.writeAll("}}\n");
+            return;
+        }
+        var max_k: usize = 0;
+        for (tail) |k| max_k = @max(max_k, k.len);
+        for (tail) |k| {
+            const val = try fs.getMeta(io, gpa, st.ino, k);
+            defer gpa.free(val);
+            try stdout.writeAll(k);
+            var pad = max_k - k.len;
+            while (pad > 0) : (pad -= 1) try stdout.writeByte(' ');
+            try stdout.print(" : {s}\n", .{val});
+        }
+        return;
+    }
+
+    // `dgfs meta list <path>` (or `dgfs meta get <path>` with 0 keys)
+    var attrs = try fs.listMeta(io, gpa, st.ino);
+    defer {
+        for (attrs.items) |x| x.deinit(gpa);
+        attrs.deinit(gpa);
+    }
+    if (json_out) {
+        try stdout.writeAll("{\"path\":");
+        try writeJsonString(stdout, logical_path);
+        try stdout.print(",\"ino\":{d},\"count\":{d},\"attributes\":{{", .{ st.ino, attrs.items.len });
+        for (attrs.items, 0..) |a, ai| {
+            if (ai > 0) try stdout.writeByte(',');
+            try writeJsonString(stdout, a.name);
+            try stdout.writeByte(':');
+            try writeJsonString(stdout, a.value);
+        }
+        try stdout.writeAll("}}\n");
+        return;
+    }
+    if (attrs.items.len == 0) {
+        try stdout.print("(no metadata attributes on {s})\n", .{logical_path});
+        return;
+    }
+    var max_k: usize = 0;
+    for (attrs.items) |a| max_k = @max(max_k, a.name.len);
+    for (attrs.items) |a| {
+        try stdout.writeAll(a.name);
+        var pad = max_k - a.name.len;
+        while (pad > 0) : (pad -= 1) try stdout.writeByte(' ');
+        try stdout.print(" : {s}\n", .{a.value});
+    }
+}
+
+fn cmdSearch(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len == 0) {
+        try printSearchUsage(stderr);
+        return error.InvalidArgument;
+    }
+
+    var raw_scope_path: ?[]const u8 = null;
+    var ftype: gfs.fs.posix.SearchFileType = .any;
+    var limit: usize = 0;
+    var show_meta = false;
+    var paths_only = false;
+    var json_out = false;
+    var q_parts: std.ArrayList([]const u8) = .empty;
+    defer q_parts.deinit(gpa);
+
+    var i: usize = 0;
+    var end_flags = false;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!end_flags) {
+            if (std.mem.eql(u8, a, "--")) {
+                end_flags = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+                try printSearchUsage(stdout);
+                return;
+            }
+            if (std.mem.eql(u8, a, "--path") or std.mem.eql(u8, a, "-p")) {
+                if (i + 1 >= args.len) return error.InvalidArgument;
+                i += 1;
+                raw_scope_path = args[i];
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--type") or std.mem.eql(u8, a, "-t")) {
+                if (i + 1 >= args.len) return error.InvalidArgument;
+                i += 1;
+                if (std.mem.eql(u8, args[i], "file") or std.mem.eql(u8, args[i], "f")) {
+                    ftype = .file;
+                } else if (std.mem.eql(u8, args[i], "dir") or std.mem.eql(u8, args[i], "d")) {
+                    ftype = .dir;
+                } else if (std.mem.eql(u8, args[i], "any")) {
+                    ftype = .any;
+                } else {
+                    try stderr.print("Error: invalid --type '{s}' (expected file, dir, or any)\n", .{args[i]});
+                    return error.InvalidArgument;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--limit") or std.mem.eql(u8, a, "-n")) {
+                if (i + 1 >= args.len) return error.InvalidArgument;
+                i += 1;
+                limit = try std.fmt.parseInt(usize, args[i], 10);
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--show-meta") or std.mem.eql(u8, a, "-m")) {
+                show_meta = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--paths-only") or std.mem.eql(u8, a, "-q")) {
+                paths_only = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--json")) {
+                json_out = true;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--pd") or std.mem.eql(u8, a, "--cluster-pubkey") or
+                std.mem.eql(u8, a, "--ns") or std.mem.eql(u8, a, "--principal-id") or
+                std.mem.eql(u8, a, "--map"))
+            {
+                if (i + 1 >= args.len) return error.InvalidArgument;
+                i += 1;
+                continue;
+            }
+        }
+        try q_parts.append(gpa, a);
+    }
+
+    if (q_parts.items.len == 0) {
+        try printSearchUsage(stderr);
+        return error.InvalidArgument;
+    }
+
+    const query_str = try std.mem.join(gpa, " ", q_parts.items);
+    defer gpa.free(query_str);
+
+    // Parse query locally first so syntax errors report immediately before touching TiKV!
+    const parsed_q = gfs.fs.meta_query.parse(gpa, query_str) catch |err| {
+        try stderr.print("Error: invalid metadata query ({s}): {s}\n", .{ @errorName(err), query_str });
+        return error.InvalidArgument;
+    };
+    defer parsed_q.deinit(gpa);
+
+    const conn = resolveClusterConn(gpa, args, raw_scope_path) catch {
+        try stderr.writeAll("Error: could not locate <mount>/.config from --path or cwd — pass --pd <ip:port> --cluster-pubkey <hex> or run inside a mounted dgfs tree.\n");
+        return error.InvalidArgument;
+    };
+    defer conn.deinit(gpa);
+    const root_pk = try hexDecode32(conn.pk_hex);
+
+    var scope_logical_owned: ?[]u8 = null;
+    defer if (scope_logical_owned) |sl| gpa.free(sl);
+    if (raw_scope_path) |sp| {
+        scope_logical_owned = try toLogicalPath(gpa, conn.mount_root, sp);
+    }
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, conn.pd);
+    defer tikv.deinit(io);
+    const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), conn.ns_id, root_pk);
+    const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+    var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+    defer bes.deinit(gpa);
+
+    var fs = try gfs.fs.PosixFs.init(gpa, tikv.metaStore(), conn.ns_id, 0xD6F5_5700_0001, conn.principal_id, pol);
+    defer fs.deinit();
+    var map_overrides = try parseMapOverrides(gpa, args);
+    defer map_overrides.deinit(gpa);
+    try attachVerifiedBackendsEx(gpa, fs, &bes, map_overrides.items, conn.principal_id, true, true, null);
+
+    const t0 = gfs.core.clock.monotonicNs();
+    var res = try fs.searchMetaParsed(io, gpa, parsed_q.root, .{
+        .path_prefix = scope_logical_owned,
+        .file_type = ftype,
+        .limit = limit,
+        .include_meta = show_meta or json_out,
+    });
+    defer res.deinit(gpa);
+    const dt_us = (gfs.core.clock.monotonicNs() -| t0) / 1000;
+
+    if (json_out) {
+        try stdout.writeAll("{\"query\":");
+        try writeJsonString(stdout, query_str);
+        try stdout.print(",\"total\":{d},\"shown\":{d},\"indexed\":{},\"elapsed_us\":{d},\"hits\":[", .{
+            res.total_matched,
+            res.hits.items.len,
+            !res.used_universe_scan,
+            dt_us,
+        });
+        for (res.hits.items, 0..) |hit, hi| {
+            if (hi > 0) try stdout.writeByte(',');
+            const kind_s: []const u8 = switch (hit.mode & linux.S.IFMT) {
+                linux.S.IFDIR => "dir",
+                linux.S.IFREG => "file",
+                linux.S.IFLNK => "symlink",
+                else => "other",
+            };
+            try stdout.print("{{\"ino\":{d},\"type\":\"{s}\",\"size\":{d},\"mode\":{d},\"uid\":{d},\"gid\":{d},\"backend_id\":{d},\"path\":", .{
+                hit.ino, kind_s, hit.size, hit.mode & 0o7777, hit.uid, hit.gid, hit.backend_id,
+            });
+            try writeJsonString(stdout, hit.path);
+            if (conn.mount_root != null) {
+                const disp = try formatDisplayPath(gpa, conn.mount_root, hit.path);
+                defer gpa.free(disp);
+                try stdout.writeAll(",\"mounted_path\":");
+                try writeJsonString(stdout, disp);
+            }
+            try stdout.writeAll(",\"meta\":{");
+            for (hit.meta.items, 0..) |m, mi| {
+                if (mi > 0) try stdout.writeByte(',');
+                try writeJsonString(stdout, m.name);
+                try stdout.writeByte(':');
+                try writeJsonString(stdout, m.value);
+            }
+            try stdout.writeAll("}}");
+        }
+        try stdout.writeAll("]}\n");
+        return;
+    }
+
+    if (paths_only) {
+        for (res.hits.items) |hit| {
+            const disp = try formatDisplayPath(gpa, conn.mount_root, hit.path);
+            defer gpa.free(disp);
+            try stdout.print("{s}\n", .{disp});
+        }
+        return;
+    }
+
+    if (res.hits.items.len == 0) {
+        const mode_s: []const u8 = if (res.used_universe_scan) "scoped scan" else "indexed";
+        try stdout.print("No matches ({s}, {d} us)\n", .{ mode_s, dt_us });
+        return;
+    }
+
+    try stdout.writeAll("TYPE  SIZE        PATH\n");
+    for (res.hits.items) |hit| {
+        const ftype_s: []const u8 = switch (hit.mode & linux.S.IFMT) {
+            linux.S.IFDIR => "dir ",
+            linux.S.IFREG => "file",
+            linux.S.IFLNK => "link",
+            else => "node",
+        };
+        var sbuf: [32]u8 = undefined;
+        const size_s: []const u8 = if ((hit.mode & linux.S.IFMT) == linux.S.IFDIR)
+            "-"
+        else
+            formatHumanSize(hit.size, &sbuf);
+        const disp = try formatDisplayPath(gpa, conn.mount_root, hit.path);
+        defer gpa.free(disp);
+        try stdout.print("{s}  {s:<10}  {s}\n", .{ ftype_s, size_s, disp });
+        if (show_meta and hit.meta.items.len > 0) {
+            try stdout.writeAll("      ");
+            for (hit.meta.items, 0..) |m, mi| {
+                if (mi > 0) try stdout.writeAll("  ");
+                try stdout.print("{s}:{s}", .{ m.name, m.value });
+            }
+            try stdout.writeByte('\n');
+        }
+    }
+    const mode_s: []const u8 = if (res.used_universe_scan) "scoped scan" else "indexed";
+    if (res.total_matched > res.hits.items.len) {
+        try stdout.print("\nShowing {d} of {d} match(es) ({s}, {d} us)\n", .{ res.hits.items.len, res.total_matched, mode_s, dt_us });
+    } else {
+        try stdout.print("\n{d} match(es) ({s}, {d} us)\n", .{ res.hits.items.len, mode_s, dt_us });
+    }
+}
+
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\dgfs — Distributed Global File System (TiKV + Mounted Local/NFS/SMB + S3/RustFS)
@@ -1455,6 +1976,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
         \\  dgfs backend <add|remove|list|scan> --pd <ip:port> ...
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
+        \\  dgfs meta    <set|get|list|rm> <path> [key:value ...]
+        \\  dgfs search  [options] <query...>            (alias: find)
         \\  dgfs fsck    [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair]
         \\  dgfs status  [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]]
         \\  dgfs clone   [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] <src_path> <dst_path>
@@ -1467,7 +1990,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs --help
         \\
         \\Tip: Mounted filesystems expose public cluster settings read-only at <mount>/.config,
-        \\     so `dgfs clone`, `dgfs status`, and `dgfs fsck` work with zero cluster flags!
+        \\     so `dgfs meta`, `dgfs search`, `dgfs clone`, `dgfs status`, and `dgfs fsck` work with zero cluster flags!
         \\
         \\Philosophies: 1. KISS  2. Performant  3. Beautiful  4. Secure
         \\
