@@ -29,14 +29,23 @@ Historically, bridging these tiers forced an unacceptable trade-off: either **mi
 5. **Zero-Trust Multi-Client Federation:**
    Different nodes mount the exact same global namespace while seeing only the backends they are cryptographically authorized and physically verified to access (Ed25519 RBAC + 128-bit `.dgfs-backend-id` volume pinning + `/proc/self/mountinfo` source verification). A stateless compute node automatically sees shared `/nfs` and `/s3` without risking access to or accidental mounting of another host's `/local` disk.
 
+### Why Not Just Use Raw Mountpoints?
+
+If a single host is reading a known file off one local NVMe drive, raw ext4/XFS will always have lower per-op overhead than a federated FUSE layer — `dgfs` does not pretend otherwise. `dgfs` is built for the real bottleneck of large-scale technical computing, where **data lives across tiers, fleets, and millions of files**:
+
+- **Discovery beats raw micro-latency at scale:** Finding the right 400 files out of 100 million across local NVMe, NFS, and S3 with `find` or external SQL catalogs is slow and brittle — external catalogs drift out of sync the instant files move or disappear. In `dgfs`, unlimited `key:value` metadata is **atomically transaction-coupled** to every file and directory in TiKV, so boolean queries (`AND`/`OR`/`NOT`/ranges/globs) stay 100% accurate and return in milliseconds.
+- **Lineage & reproducibility are built into the filesystem:** Tag inputs and outputs with provenance (`cohort`, `ref_genome`, `solver_ver`, `git_sha`, `qc_pass`, `epoch`, `score`) and branch multi-terabyte inputs or checkpoints instantaneously via O(1) CoW cloning (`dgfs clone`) without duplicating storage.
+- **Data-in-place preserves raw-speed escape hatches:** Because `dgfs` never locks data inside proprietary chunks, workloads use the global POSIX namespace for orchestration, discovery, locking, quotas, and S3 POSIX writes — while latency-critical inner loops can still bypass FUSE directly via `libdgfs.so` (`dgfs_pread`/`dgfs_fiemap`) or read native backing files in place.
+
 ### Ideal Workloads
 
 | Workload | How `dgfs` Helps |
 |---|---|
-| **AI / ML Training & Inference** | Keep hot working sets on local NVMe, shared corpora on NFS, and checkpoints on S3/RustFS under one path; tag artifacts with `model`, `epoch`, `dataset`, `score`; branch checkpoints instantly with O(1) CoW `dgfs clone`; stream via `libdgfs.so`. |
-| **Multi-Tier Enterprise Consolidation** | Federate existing NFS exports, SMB shares, and S3 buckets into a single RBAC-governed POSIX namespace with zero migration downtime and native dual-access reconciliation. |
-| **HPC & Scientific Data Lakes** | Discover experimental outputs across scratch, shared cluster storage, and object archives using sub-millisecond boolean metadata queries while preserving strict POSIX locks, ACLs, quotas, and `open_by_handle_at` semantics. |
-| **Heterogeneous Compute Fleets** | Mix local-NVMe nodes and diskless/stateless nodes in one peer-coherent namespace where each client automatically attaches only its verified, RBAC-permitted backends. |
+| **AI / ML Training & Inference** | Keep hot working sets on local NVMe, shared corpora on NFS, and checkpoints on S3/RustFS under one namespace; tag runs with `model`, `epoch`, `dataset`, `eval_score`; query training slices (`dataset:web_v4 AND quality>=0.9 AND !pii:true`); branch checkpoints in microseconds via O(1) CoW `dgfs clone`; stream directly via `libdgfs.so`. |
+| **Genomics & Bioinformatics** | Organize millions of FASTQ, BAM/CRAM, and VCF files across hot NVMe scratch, shared NFS sequencers, and S3 archives without brittle folder-naming conventions; instantly locate cohorts (`cohort:oncology AND ref_genome:GRCh38 AND qc_pass:true AND !contaminated`) while keeping native files readable by standard `samtools`/`bcftools` pipelines. |
+| **Scientific Simulations (CFD / FEA / Climate / Physics)** | Span local burst scratch, shared cluster storage, and cold object archives across hundreds of parameter sweeps; index outputs by `solver`, `reynolds`, `mesh_res`, `timestep`, and `converged:true` while preserving strict distributed POSIX locks, quotas, and `open_by_handle_at` semantics. |
+| **Multi-Tier Enterprise Consolidation** | Federate existing NFS exports, SMB shares, and S3 buckets into one RBAC-governed POSIX namespace with zero migration downtime, real-time external-change reconciliation, and an embedded TLS 1.3 Web File Manager. |
+| **Heterogeneous Compute Fleets** | Mix local-NVMe nodes and diskless/stateless nodes in one peer-coherent namespace where each client automatically attaches only its cryptographically verified, RBAC-permitted backends. |
 
 ---
 
