@@ -669,6 +669,8 @@ pub const WebServer = struct {
             }
             w.writeAll(",\"conflict_policy\":") catch return error.OutOfMemory;
             http.writeJsonString(w, @tagName(be.config.conflict_policy)) catch return error.OutOfMemory;
+            w.writeAll(",\"orphan_policy\":") catch return error.OutOfMemory;
+            http.writeJsonString(w, @tagName(be.config.orphan_policy)) catch return error.OutOfMemory;
             w.writeAll(",\"state\":") catch return error.OutOfMemory;
             http.writeJsonString(w, @tagName(be.config.state)) catch return error.OutOfMemory;
             w.print(",\"supports_random_write\":{},\"is_remote\":{}}}", .{ caps.supports_random_write, caps.is_remote }) catch return error.OutOfMemory;
@@ -804,11 +806,14 @@ pub const WebServer = struct {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
         };
-        var buf: [256]u8 = undefined;
-        const body = std.fmt.bufPrint(&buf, "{{\"ingested\":{d},\"updated\":{d},\"deleted\":{d},\"conflicts_gfs_wins\":{d},\"conflicts_external_wins\":{d},\"conflicts_quarantined\":{d}}}", .{
+        var buf: [384]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"ingested\":{d},\"updated\":{d},\"deleted\":{d},\"tombstoned\":{d},\"orphans_detected\":{d},\"healed\":{d},\"conflicts_gfs_wins\":{d},\"conflicts_external_wins\":{d},\"conflicts_quarantined\":{d}}}", .{
             rep.ingested,
             rep.updated,
             rep.deleted,
+            rep.tombstoned,
+            rep.orphans_detected,
+            rep.healed,
             rep.conflicts_gfs_wins,
             rep.conflicts_external_wins,
             rep.conflicts_quarantined,
@@ -825,24 +830,32 @@ pub const WebServer = struct {
         defer if (rep_str) |s| self.gpa.free(s);
         const repair = if (rep_str) |s| std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") else false;
 
+        const prune_str = http.queryParamAlloc(self.gpa, req.query, "prune_orphans") catch null;
+        defer if (prune_str) |s| self.gpa.free(s);
+        const prune_orphans = if (prune_str) |s| std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") else false;
+
         const checker = fsck_mod.Fsck.init(self.gpa, self.fs);
-        const rep = checker.run(self.io, repair) catch |err| {
+        const rep = checker.runWithOptions(self.io, .{ .repair = repair, .prune_orphans = prune_orphans }) catch |err| {
             http.sendJsonError(stream, self.io, self.gpa, http.statusForError(err), @errorName(err));
             return;
         };
-        var buf: [384]u8 = undefined;
-        const body = std.fmt.bufPrint(&buf, "{{\"clean\":{},\"inodes_checked\":{d},\"dentries_checked\":{d},\"bindings_checked\":{d},\"quotas_checked\":{d},\"dangling_dentries\":{d},\"nlink_mismatches\":{d},\"orphan_anomalies\":{d},\"binding_anomalies\":{d},\"materialize_q_anomalies\":{d},\"quota_mismatches\":{d},\"repairs_applied\":{d}}}", .{
+        var buf: [512]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"clean\":{},\"inodes_checked\":{d},\"dentries_checked\":{d},\"bindings_checked\":{d},\"quotas_checked\":{d},\"meta_idx_checked\":{d},\"orphaned_tombstones\":{d},\"dangling_dentries\":{d},\"nlink_mismatches\":{d},\"orphan_anomalies\":{d},\"binding_anomalies\":{d},\"materialize_q_anomalies\":{d},\"quota_mismatches\":{d},\"meta_idx_anomalies\":{d},\"orphans_pruned\":{d},\"repairs_applied\":{d}}}", .{
             rep.isClean(),
             rep.inodes_checked,
             rep.dentries_checked,
             rep.bindings_checked,
             rep.quotas_checked,
+            rep.meta_idx_checked,
+            rep.orphaned_tombstones,
             rep.dangling_dentries,
             rep.nlink_mismatches,
             rep.orphan_anomalies,
             rep.binding_anomalies,
             rep.materialize_q_anomalies,
             rep.quota_mismatches,
+            rep.meta_idx_anomalies,
+            rep.orphans_pruned,
             rep.repairs_applied,
         }) catch return;
         http.sendJson(stream, self.io, "200 OK", "", body);

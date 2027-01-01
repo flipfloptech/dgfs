@@ -455,55 +455,56 @@ fn attachVerifiedBackendsEx(
 
 fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len == 0) {
-        try stderr.writeAll("Usage: dgfs backend <add|remove|list|scan> ...\n");
+        try stderr.writeAll("Usage: dgfs backend <add|policy|remove|list|scan> ...\n");
         return error.InvalidArgument;
     }
     const sub = args[0];
     const rest = args[1..];
-    const pd = getFlag(rest, "--pd") orelse return error.InvalidArgument;
-    const ns_id: u32 = if (getFlag(rest, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else 1;
 
-    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
-    defer tikv.deinit(io);
-
-    if (std.mem.eql(u8, sub, "list")) {
-        const pk_hex = getFlag(rest, "--cluster-pubkey") orelse return error.InvalidArgument;
-        const root_pk = try hexDecode32(pk_hex);
+    if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "scan")) {
+        const conn = resolveClusterConn(gpa, rest, null) catch {
+            try stderr.writeAll("Usage: dgfs backend <list|scan> [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--backend <id>]\n");
+            return error.InvalidArgument;
+        };
+        defer conn.deinit(gpa);
+        const root_pk = try hexDecode32(conn.pk_hex);
+        const ns_id = conn.ns_id;
+        const tikv = try gfs.meta.TiKvStore.init(gpa, io, conn.pd);
+        defer tikv.deinit(io);
         const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
-        var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
-        defer pol.deinit(gpa);
-        var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
-        defer {
-            for (bes.items) |b| b.deinit(gpa);
-            bes.deinit(gpa);
-        }
-        try stdout.print("Verified Federated Backends ({d}):\n", .{bes.items.len});
-        for (bes.items) |b| {
-            const uuid_buf = gfs.backend.identity.formatUuid(b.backend_uuid);
-            const uuid_short: []const u8 = if (gfs.backend.identity.isZeroUuid(b.backend_uuid)) "unpinned" else uuid_buf[0..8];
-            const src_disp: []const u8 = if (b.mount_source.len > 0) b.mount_source else "-";
-            try stdout.print("  id={d:<4} kind={s:<8} prefix={s:<14} target={s:<28} uuid={s:<8} source={s:<28} policy={s}\n", .{
-                b.backend_id,
-                @tagName(b.kind),
-                b.mount_prefix,
-                b.target,
-                uuid_short,
-                src_disp,
-                @tagName(b.conflict_policy),
-            });
-        }
-        return;
-    }
 
-    if (std.mem.eql(u8, sub, "scan")) {
-        const pk_hex = getFlag(rest, "--cluster-pubkey") orelse return error.InvalidArgument;
-        const root_pk = try hexDecode32(pk_hex);
+        if (std.mem.eql(u8, sub, "list")) {
+            var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+            defer pol.deinit(gpa);
+            var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+            defer {
+                for (bes.items) |b| b.deinit(gpa);
+                bes.deinit(gpa);
+            }
+            try stdout.print("Verified Federated Backends ({d}):\n", .{bes.items.len});
+            for (bes.items) |b| {
+                const uuid_buf = gfs.backend.identity.formatUuid(b.backend_uuid);
+                const uuid_short: []const u8 = if (gfs.backend.identity.isZeroUuid(b.backend_uuid)) "unpinned" else uuid_buf[0..8];
+                const src_disp: []const u8 = if (b.mount_source.len > 0) b.mount_source else "-";
+                try stdout.print("  id={d:<4} kind={s:<8} prefix={s:<14} target={s:<28} uuid={s:<8} source={s:<24} conflict={s:<13} orphan={s}\n", .{
+                    b.backend_id,
+                    @tagName(b.kind),
+                    b.mount_prefix,
+                    b.target,
+                    uuid_short,
+                    src_disp,
+                    @tagName(b.conflict_policy),
+                    @tagName(b.orphan_policy),
+                });
+            }
+            return;
+        }
+
         const principal_id: u64 = if (getFlag(rest, "--principal-id")) |s| try std.fmt.parseInt(u64, s, 10) else gfs.core.rbac.ROOT_ADMIN_ID;
         const filter_be: ?u32 = if (getFlag(rest, "--backend")) |s| try std.fmt.parseInt(u32, s, 10) else null;
         var map_overrides = try parseMapOverrides(gpa, rest);
         defer map_overrides.deinit(gpa);
 
-        const cp = gfs.fs.ControlPlane.init(gpa, tikv.metaStore(), ns_id, root_pk);
         const pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
         var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
         defer bes.deinit(gpa);
@@ -514,16 +515,27 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
 
         const rec = gfs.data.Reconciler.init(gpa, fs);
         const rep = try rec.scanAll(io, filter_be);
-        try stdout.print("Reconciled ingested={d} updated={d} deleted={d} conflicts(gfs={d} external={d} quarantined={d})\n", .{
+        try stdout.print("Reconciled ingested={d} updated={d} deleted={d} tombstoned={d} orphans={d} healed={d} conflicts(gfs={d} external={d} quarantined={d})\n", .{
             rep.ingested,
             rep.updated,
             rep.deleted,
+            rep.tombstoned,
+            rep.orphans_detected,
+            rep.healed,
             rep.conflicts_gfs_wins,
             rep.conflicts_external_wins,
             rep.conflicts_quarantined,
         });
         return;
     }
+
+    const disc = discoverMountConfig(gpa, null);
+    defer if (disc) |d| d.deinit(gpa);
+    const pd = getFlag(rest, "--pd") orelse (if (disc) |d| d.pd else return error.InvalidArgument);
+    const ns_id: u32 = if (getFlag(rest, "--ns")) |s| try std.fmt.parseInt(u32, s, 10) else (if (disc) |d| d.ns_id else 1);
+
+    const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
+    defer tikv.deinit(io);
 
     const key_path = getFlag(rest, "--admin-key") orelse return error.InvalidArgument;
     const signer_kp = try loadKeypair0600(key_path);
@@ -539,6 +551,7 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         const target = getFlag(rest, "--target") orelse return error.InvalidArgument;
         const cred_ref = getFlag(rest, "--cred") orelse "";
         const conflict = if (getFlag(rest, "--conflict")) |c| (gfs.backend.ConflictPolicy.parseName(c) orelse return error.InvalidArgument) else .gfs_wins;
+        const orphan_pol = if (getFlag(rest, "--orphan-policy")) |op| (gfs.backend.OrphanPolicy.parseName(op) orelse return error.InvalidArgument) else .prune;
         const req_uuid: ?[16]u8 = if (getFlag(rest, "--uuid")) |u_str|
             (gfs.backend.identity.parseUuid(u_str) orelse return error.InvalidArgument)
         else
@@ -566,6 +579,7 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
             .backend_id = id,
             .kind = kind,
             .conflict_policy = conflict,
+            .orphan_policy = orphan_pol,
             .backend_uuid = backend_uuid,
             .name = name,
             .mount_prefix = prefix,
@@ -575,7 +589,7 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
         }, nowNs());
         if (!gfs.backend.identity.isZeroUuid(backend_uuid)) {
             const ustr = gfs.backend.identity.formatUuid(backend_uuid);
-            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s} uuid={s} source={s}\n", .{
+            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s} uuid={s} source={s} conflict={s} orphan={s}\n", .{
                 id,
                 name,
                 @tagName(kind),
@@ -583,10 +597,66 @@ fn cmdBackend(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdo
                 target,
                 &ustr,
                 detected_source orelse "local",
+                @tagName(conflict),
+                @tagName(orphan_pol),
             });
         } else {
-            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s}\n", .{ id, name, @tagName(kind), prefix, target });
+            try stdout.print("Registered signed backend id={d} ({s}) kind={s} prefix={s} -> {s} conflict={s} orphan={s}\n", .{
+                id,
+                name,
+                @tagName(kind),
+                prefix,
+                target,
+                @tagName(conflict),
+                @tagName(orphan_pol),
+            });
         }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "policy")) {
+        const id = try std.fmt.parseInt(u32, getFlag(rest, "--id") orelse {
+            try stderr.writeAll("Usage: dgfs backend policy --pd <ip:port> --admin-key <keyfile> [--ns <id>] --id <id> [--orphan-policy prune|tombstone|keep] [--conflict gfs-wins|external-wins|quarantine]\n");
+            return error.InvalidArgument;
+        }, 10);
+        const new_orphan: ?gfs.backend.OrphanPolicy = if (getFlag(rest, "--orphan-policy")) |op|
+            (gfs.backend.OrphanPolicy.parseName(op) orelse return error.InvalidArgument)
+        else
+            null;
+        const new_conflict: ?gfs.backend.ConflictPolicy = if (getFlag(rest, "--conflict")) |c|
+            (gfs.backend.ConflictPolicy.parseName(c) orelse return error.InvalidArgument)
+        else
+            null;
+        if (new_orphan == null and new_conflict == null) {
+            try stderr.writeAll("Error: specify at least one of --orphan-policy or --conflict\n");
+            return error.InvalidArgument;
+        }
+
+        var pol = try cp.loadVerifiedPolicy(io, 1, nowNs());
+        defer pol.deinit(gpa);
+        var bes = try cp.loadVerifiedBackends(io, &pol, nowNs());
+        defer {
+            for (bes.items) |b| b.deinit(gpa);
+            bes.deinit(gpa);
+        }
+        var found: ?*gfs.backend.OwnedBackendConfig = null;
+        for (bes.items) |*b| {
+            if (b.backend_id == id) {
+                found = b;
+                break;
+            }
+        }
+        const target_be = found orelse return error.FileNotFound;
+        if (new_orphan) |op| target_be.orphan_policy = op;
+        if (new_conflict) |cp_val| target_be.conflict_policy = cp_val;
+
+        try cp.addBackend(io, signer_kp, signer_id, target_be.view(), nowNs());
+        try stdout.print("Updated signed policy for backend id={d} ({s}): conflict={s} orphan={s}\n", .{
+            target_be.backend_id,
+            target_be.name,
+            @tagName(target_be.conflict_policy),
+            @tagName(target_be.orphan_policy),
+        });
         return;
     }
 
@@ -1223,7 +1293,7 @@ fn toLogicalPath(gpa: std.mem.Allocator, mount_root: ?[]const u8, input: []const
 
 fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     const conn = resolveClusterConn(gpa, args, null) catch {
-        try stderr.writeAll("Usage: dgfs fsck [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair]\n  (Run inside a mounted dgfs tree to auto-discover .config, or pass --pd/--cluster-pubkey.)\n");
+        try stderr.writeAll("Usage: dgfs fsck [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair] [--prune-orphans]\n  (Run inside a mounted dgfs tree to auto-discover .config, or pass --pd/--cluster-pubkey.)\n");
         return error.InvalidArgument;
     };
     defer conn.deinit(gpa);
@@ -1231,6 +1301,7 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
     const ns_id = conn.ns_id;
     const pd = conn.pd;
     const repair = hasFlag(args, "--repair");
+    const prune_orphans = hasFlag(args, "--prune-orphans");
 
     const tikv = try gfs.meta.TiKvStore.init(gpa, io, pd);
     defer tikv.deinit(io);
@@ -1246,14 +1317,15 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
     try attachVerifiedBackends(gpa, fs, &bes, map_overrides.items, gfs.core.rbac.ROOT_ADMIN_ID, false, stderr);
 
     const checker = gfs.fs.Fsck.init(gpa, fs);
-    const rep = try checker.run(io, repair);
-    try stdout.print("fsck clean={} inodes={d} dentries={d} bindings={d} quotas={d} meta_idx={d} issues(dangling={d} nlink={d} orphan={d} binding={d} mat_q={d} quota={d} meta_idx={d}) repairs={d}\n", .{
+    const rep = try checker.runWithOptions(io, .{ .repair = repair, .prune_orphans = prune_orphans });
+    try stdout.print("fsck clean={} inodes={d} dentries={d} bindings={d} quotas={d} meta_idx={d} tombstones={d} issues(dangling={d} nlink={d} orphan={d} binding={d} mat_q={d} quota={d} meta_idx={d}) pruned={d} repairs={d}\n", .{
         rep.isClean(),
         rep.inodes_checked,
         rep.dentries_checked,
         rep.bindings_checked,
         rep.quotas_checked,
         rep.meta_idx_checked,
+        rep.orphaned_tombstones,
         rep.dangling_dentries,
         rep.nlink_mismatches,
         rep.orphan_anomalies,
@@ -1261,6 +1333,7 @@ fn cmdFsck(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdout:
         rep.materialize_q_anomalies,
         rep.quota_mismatches,
         rep.meta_idx_anomalies,
+        rep.orphans_pruned,
         rep.repairs_applied,
     });
     try stdout.flush();
@@ -1298,12 +1371,13 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, stdou
         const ubuf = gfs.backend.identity.formatUuid(b.backend_uuid);
         const ushort: []const u8 = if (gfs.backend.identity.isZeroUuid(b.backend_uuid)) "unpinned" else ubuf[0..8];
         const src_disp: []const u8 = if (b.mount_source.len > 0) b.mount_source else "-";
-        try stdout.print("    #{d:<3} {s:<12} kind={s:<8} prefix={s:<10} uuid={s:<8} source={s}\n", .{
+        try stdout.print("    #{d:<3} {s:<12} kind={s:<8} prefix={s:<10} uuid={s:<8} orphan={s:<9} source={s}\n", .{
             b.backend_id,
             b.name,
             @tagName(b.kind),
             b.mount_prefix,
             ushort,
+            @tagName(b.orphan_policy),
             src_disp,
         });
     }
@@ -1974,11 +2048,11 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  dgfs keygen  --out <0600-keyfile>
         \\  dgfs init    --pd <ip:port> --admin-key <keyfile> [--ns <id>]
         \\  dgfs rbac    <grant|revoke|list> --pd <ip:port> ...
-        \\  dgfs backend <add|remove|list|scan> --pd <ip:port> ...
+        \\  dgfs backend <add|policy|remove|list|scan> --pd <ip:port> ...
         \\  dgfs quota   <set|list|recount>     --pd <ip:port> ...
         \\  dgfs meta    <set|get|list|rm> <path> [key:value ...]
         \\  dgfs search  [options] <query...>            (alias: find)
-        \\  dgfs fsck    [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair]
+        \\  dgfs fsck    [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] [--repair] [--prune-orphans]
         \\  dgfs status  [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]]
         \\  dgfs clone   [--pd <ip:port> --cluster-pubkey <hex> [--ns <id>]] <src_path> <dst_path>
         \\  dgfs bench   <mounted-dir> [--files <N>] [--size-mb <M>]

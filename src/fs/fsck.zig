@@ -22,12 +22,22 @@ const store_mod = @import("../meta/store.zig");
 const posix_fs = @import("posix.zig");
 const quota_mod = @import("quota.zig");
 
+pub const FsckOptions = struct {
+    repair: bool = false,
+    /// Explicitly reap confirmed-`FileNotFound` dead bindings AND `BINDING_FLAG_ORPHANED`
+    /// tombstones (cleaning dentries, inodes, bindings, xattrs, and metadata search indices).
+    /// Never prunes on transient network/IO errors!
+    prune_orphans: bool = false,
+};
+
 pub const FsckReport = struct {
     inodes_checked: u64 = 0,
     dentries_checked: u64 = 0,
     bindings_checked: u64 = 0,
     quotas_checked: u64 = 0,
     meta_idx_checked: u64 = 0,
+    /// Informational count of intentional `OrphanPolicy.tombstone` entries (`BINDING_FLAG_ORPHANED`).
+    orphaned_tombstones: u64 = 0,
 
     dangling_dentries: u64 = 0,
     nlink_mismatches: u64 = 0,
@@ -36,6 +46,7 @@ pub const FsckReport = struct {
     materialize_q_anomalies: u64 = 0,
     quota_mismatches: u64 = 0,
     meta_idx_anomalies: u64 = 0,
+    orphans_pruned: u64 = 0,
     repairs_applied: u64 = 0,
 
     pub fn isClean(self: FsckReport) bool {
@@ -58,6 +69,11 @@ pub const Fsck = struct {
     }
 
     pub fn run(self: *const Fsck, io: Io, repair: bool) errors.Error!FsckReport {
+        return self.runWithOptions(io, .{ .repair = repair });
+    }
+
+    pub fn runWithOptions(self: *const Fsck, io: Io, opts: FsckOptions) errors.Error!FsckReport {
+        const repair = opts.repair;
         var rep: FsckReport = .{};
 
         var inodes: std.AutoHashMapUnmanaged(u64, keyspace.InodeRecord) = .empty;
@@ -68,6 +84,8 @@ pub const Fsck = struct {
         defer child_subdirs.deinit(self.gpa);
         var dirty_inos: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer dirty_inos.deinit(self.gpa);
+        var prune_candidates: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer prune_candidates.deinit(self.gpa);
         var exp_meta_key: std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, keyspace.MetaIndexRecord) = .empty;
         defer exp_meta_key.deinit(self.gpa);
         var exp_meta_kv: std.AutoHashMapUnmanaged(keyspace.MetaIdxKeyBuf, keyspace.MetaIndexRecord) = .empty;
@@ -134,6 +152,19 @@ pub const Fsck = struct {
                 };
                 if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING | keyspace.BINDING_FLAG_DIRTY_META)) != 0) {
                     dirty_inos.put(self.gpa, ino, {}) catch return error.OutOfMemory;
+                } else if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) {
+                    rep.orphaned_tombstones += 1;
+                    if (opts.prune_orphans) {
+                        if (self.fs.findBackendDriver(b.backend_id)) |driver| {
+                            if (driver.statNative(io, b.physical_key)) |_| {
+                                // Native file actually returned — let `backend scan` auto-heal instead of deleting!
+                            } else |e| {
+                                if (e == error.FileNotFound) {
+                                    prune_candidates.put(self.gpa, ino, {}) catch return error.OutOfMemory;
+                                }
+                            }
+                        }
+                    }
                 } else if (self.fs.findBackendDriver(b.backend_id)) |driver| {
                     // Verify native file/object exists on attached clean backend!
                     if (driver.statNative(io, b.physical_key)) |_| {} else |e| {
@@ -141,6 +172,10 @@ pub const Fsck = struct {
                             ino, b.backend_id, b.flags, b.physical_key, b.desired_path, e,
                         });
                         rep.binding_anomalies += 1;
+                        // Only confirmed `FileNotFound` is eligible for `--prune-orphans` (never transient I/O errors!).
+                        if (opts.prune_orphans and e == error.FileNotFound) {
+                            prune_candidates.put(self.gpa, ino, {}) catch return error.OutOfMemory;
+                        }
                     }
                 }
             } else if (kv.key.len == @sizeOf(keyspace.XattrKeyBuf) and kv.key[7] == @backingInt(keyspace.SlotKind.xattr)) {
@@ -351,6 +386,24 @@ pub const Fsck = struct {
                 bi = end;
             }
         }
+        if (opts.prune_orphans and prune_candidates.count() > 0) {
+            // Reap every dentry pointing to a confirmed-missing orphan or tombstone via `fs.unlink`
+            // (atomically removing dentries, inodes, bindings, xattrs, and meta_key/kv search indices!).
+            for (scan.items.items) |kv| {
+                if (kv.key.len != @sizeOf(keyspace.DentryKeyBuf) or kv.key[7] != @backingInt(keyspace.SlotKind.dentry)) continue;
+                const parent_ino = std.mem.readInt(u64, kv.key[8..16], .big);
+                const dec = keyspace.DentryRecord.decode(kv.value) catch continue;
+                if (!prune_candidates.contains(dec.child_ino)) continue;
+                if (self.fs.unlink(io, parent_ino, dec.name)) |_| {
+                    rep.orphans_pruned += 1;
+                    rep.repairs_applied += 1;
+                } else |err| {
+                    log.warn("fsck prune-orphans unlink failed: parent={d} name='{s}' ino={d} err={t}", .{
+                        parent_ino, dec.name, dec.child_ino, err,
+                    });
+                }
+            }
+        }
         return rep;
     }
 
@@ -455,4 +508,52 @@ test "Fsck: verifies clean namespace, catches quota C18 drift + missing native f
     try testing.expectEqual(@as(u64, 1), repaired.repairs_applied);
     const after = try checker.run(io, false);
     try testing.expect(after.isClean());
+
+    // 3. Orphaned backing files (both raw missing binding & `.tombstone`):
+    //    `fsck` reports both clearly and `--prune-orphans` reaps them + cleans meta_idx!
+    const f_dead = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d.ino, "dead.bin", 0o100644, 0);
+    _ = try fs.write(io, f_dead.ino, 0, "bye", false);
+    try fs.setMetaBatch(io, f_dead.ino, &.{.{ .key = "tag", .value = "orphan-test" }});
+    const f_tomb = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d.ino, "tomb.bin", 0o100644, 0);
+    _ = try fs.write(io, f_tomb.ino, 0, "bye2", false);
+    try fs.setMetaBatch(io, f_tomb.ino, &.{.{ .key = "tag", .value = "orphan-test" }});
+
+    try tmp.dir.deleteFile(io, "dead.bin");
+    try tmp.dir.deleteFile(io, "tomb.bin");
+    try testing.expect(try fs.markBindingOrphaned(io, f_tomb.ino));
+
+    const pre_prune = try checker.run(io, false);
+    try testing.expectEqual(@as(u64, 1), pre_prune.binding_anomalies);
+    try testing.expectEqual(@as(u64, 1), pre_prune.orphaned_tombstones);
+
+    const pruned = try checker.runWithOptions(io, .{ .prune_orphans = true });
+    try testing.expectEqual(@as(u64, 2), pruned.orphans_pruned);
+
+    const post_prune = try checker.run(io, false);
+    try testing.expect(post_prune.isClean());
+    try testing.expectEqual(@as(u64, 0), post_prune.orphaned_tombstones);
+    try testing.expectEqual(@as(u64, 0), post_prune.binding_anomalies);
+    var sr = try fs.searchMeta(io, gpa, "tag:orphan-test", .{});
+    defer sr.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), sr.hits.items.len);
+
+    // 4. Cold-cache regression (fresh `dgfs fsck --prune-orphans` CLI process with empty `dir_paths`):
+    //    must resolve nested parent directory path from TiKV instead of hitting EROFS on `/`!
+    const sub = try fs.mkdir(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d.ino, "nested_cold", 0o755);
+    const f_cold = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, sub.ino, "cold_dead.bin", 0o100644, 0);
+    _ = try fs.write(io, f_cold.ino, 0, "cold", false);
+    try tmp.dir.deleteFile(io, "nested_cold/cold_dead.bin");
+
+    const pol_cold = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes_cold = try cp.loadVerifiedBackends(io, &pol_cold, now);
+    defer bes_cold.deinit(gpa);
+    var fs_cold = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x8888, rbac.ROOT_ADMIN_ID, pol_cold);
+    defer fs_cold.deinit();
+    const mb_cold = try backend_mod.mounted.MountedBackend.open(gpa, bes_cold.items[0].target);
+    try fs_cold.attachBackend(bes_cold.items[0], mb_cold.backend());
+
+    const cold_checker = Fsck.init(gpa, fs_cold);
+    const cold_pruned = try cold_checker.runWithOptions(io, .{ .prune_orphans = true });
+    try testing.expectEqual(@as(u64, 1), cold_pruned.orphans_pruned);
+    try testing.expect((try cold_checker.run(io, false)).isClean());
 }

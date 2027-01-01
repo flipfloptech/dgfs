@@ -40,6 +40,9 @@ pub const stats = struct {
     pub var external_ingested: counters.ShardedCounter = .{};
     pub var external_invalidated: counters.ShardedCounter = .{};
     pub var external_deleted: counters.ShardedCounter = .{};
+    pub var external_tombstoned: counters.ShardedCounter = .{};
+    pub var external_orphaned: counters.ShardedCounter = .{};
+    pub var external_healed: counters.ShardedCounter = .{};
     pub var external_conflicts_gfs_wins: counters.ShardedCounter = .{};
     pub var external_conflicts_external_wins: counters.ShardedCounter = .{};
     pub var external_conflicts_quarantined: counters.ShardedCounter = .{};
@@ -49,6 +52,9 @@ pub const ReconcileReport = struct {
     ingested: u64 = 0,
     updated: u64 = 0,
     deleted: u64 = 0,
+    tombstoned: u64 = 0,
+    orphans_detected: u64 = 0,
+    healed: u64 = 0,
     conflicts_gfs_wins: u64 = 0,
     conflicts_external_wins: u64 = 0,
     conflicts_quarantined: u64 = 0,
@@ -78,6 +84,9 @@ pub const Reconciler = struct {
             total.ingested += sub.ingested;
             total.updated += sub.updated;
             total.deleted += sub.deleted;
+            total.tombstoned += sub.tombstoned;
+            total.orphans_detected += sub.orphans_detected;
+            total.healed += sub.healed;
             total.conflicts_gfs_wins += sub.conflicts_gfs_wins;
             total.conflicts_external_wins += sub.conflicts_external_wins;
             total.conflicts_quarantined += sub.conflicts_quarantined;
@@ -256,36 +265,157 @@ pub const Reconciler = struct {
             }
         }
 
-        // 2. Detect external deletes: TiKV dentries in this dir bound to this backend
-        //    that vanished natively on the backend!
-        var rd = self.fs.readdir(io, self.gpa, dir_ino, 0, 1024) catch return;
-        defer rd.deinit(self.gpa);
-        for (rd.entries.items) |ent| {
+        // 2. Detect external deletes (files AND subdirectories) across ALL pages
+        //    of this TiKV directory (zero 1024-entry truncation cap!).
+        var all_entries = self.readdirAll(io, dir_ino) catch return;
+        defer all_entries.deinit(self.gpa);
+        const supports_native_dirs = be.driver.capabilities().supports_random_write;
+
+        for (all_entries.entries.items) |ent| {
             if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
-            if (ent.file_type != linux.DT.REG) continue;
             if (native_seen.contains(ent.name)) continue;
             if (std.mem.indexOf(u8, ent.name, ".gfs-conflict-") != null) continue;
 
-            const b_opt = self.fs.getBindingOwned(io, self.gpa, ent.ino) catch continue;
-            if (b_opt == null) continue;
-            defer b_opt.?.deinit(self.gpa);
-            const b = b_opt.?;
+            if (ent.file_type == linux.DT.REG) {
+                try self.handleOrphanedFile(io, be, dir_ino, ent.name, ent.ino, rep);
+            } else if (ent.file_type == linux.DT.DIR) {
+                const st = self.fs.getattr(io, ent.ino) catch continue;
+                if (st.rec.backend_id != be.config.backend_id) continue;
+                const sub_rel = if (rel_dir.len == 0)
+                    self.gpa.dupe(u8, ent.name) catch return error.OutOfMemory
+                else
+                    std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ rel_dir, ent.name }) catch return error.OutOfMemory;
+                defer self.gpa.free(sub_rel);
 
-            if (b.backend_id != be.config.backend_id) continue;
-            // Never delete a file that is still WAL-staged or pending cross-backend move!
-            if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0) continue;
-
-            // Confirm via statNative before removing from TiKV!
-            if (be.driver.statNative(io, b.physical_key)) |_| {
-                continue; // still exists
-            } else |e| {
-                if (e != error.FileNotFound) continue;
+                if (supports_native_dirs) {
+                    // On POSIX backends (local/NFS/SMB), confirm the directory itself vanished
+                    // via statNative before recursing & pruning bottom-up.
+                    if (be.driver.statNative(io, sub_rel)) |_| {
+                        continue; // still exists natively
+                    } else |e| {
+                        if (e != error.FileNotFound) continue;
+                    }
+                    try self.handleVanishedDirRecursive(io, be, dir_ino, ent.name, ent.ino, depth + 1, true, rep);
+                } else {
+                    // On object/S3 backends, directories are virtual prefixes (empty dirs have no
+                    // S3 object): descend to detect vanished S3 objects inside, without deleting
+                    // intentionally empty POSIX directories.
+                    try self.handleVanishedDirRecursive(io, be, dir_ino, ent.name, ent.ino, depth + 1, false, rep);
+                }
             }
+        }
+    }
 
-            self.fs.unlink(io, dir_ino, ent.name) catch continue;
-            rep.deleted += 1;
-            stats.external_deleted.inc();
-            if (self.inval_fn) |cb| cb(self.inval_ctx.?, ent.ino);
+    fn readdirAll(self: *const Reconciler, io: Io, dir_ino: u64) errors.Error!posix_fs.ReadDirResult {
+        var out: posix_fs.ReadDirResult = .{};
+        errdefer out.deinit(self.gpa);
+        var cookie: u64 = 0;
+        const page_limit: usize = 1024;
+        while (true) {
+            var page = try self.fs.readdir(io, self.gpa, dir_ino, cookie, page_limit);
+            defer page.deinit(self.gpa);
+            const got = page.entries.items.len;
+            if (got == 0) break;
+            const next_cookie = page.entries.items[got - 1].cookie + 1;
+            out.entries.ensureUnusedCapacity(self.gpa, got) catch return error.OutOfMemory;
+            out.entries.appendSliceAssumeCapacity(page.entries.items);
+            page.entries.clearRetainingCapacity();
+            if (got < page_limit) break;
+            cookie = next_cookie;
+        }
+        return out;
+    }
+
+    fn handleOrphanedFile(
+        self: *const Reconciler,
+        io: Io,
+        be: *const posix_fs.MountedBackendEntry,
+        dir_ino: u64,
+        ent_name: []const u8,
+        ino: u64,
+        rep: *ReconcileReport,
+    ) errors.Error!void {
+        const b_opt = self.fs.getBindingOwned(io, self.gpa, ino) catch return;
+        if (b_opt == null) return;
+        defer b_opt.?.deinit(self.gpa);
+        const b = b_opt.?;
+
+        if (b.backend_id != be.config.backend_id) return;
+        // Never touch a file that is still WAL-staged or pending cross-backend move!
+        if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0) return;
+
+        // Confirm via statNative before applying any orphan policy!
+        if (be.driver.statNative(io, b.physical_key)) |nstat| {
+            // Native file still exists (e.g. O(1)-renamed S3 object or restored tombstone)!
+            if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) {
+                if (self.fs.healBindingOrphaned(io, ino, nstat) catch false) {
+                    rep.healed += 1;
+                    stats.external_healed.inc();
+                    if (self.inval_fn) |cb| cb(self.inval_ctx.?, ino);
+                }
+            }
+            return;
+        } else |e| {
+            // Fail-safe: never prune/tombstone on transient network/IO errors!
+            if (e != error.FileNotFound) return;
+        }
+
+        switch (be.config.orphan_policy) {
+            .prune => {
+                self.fs.unlink(io, dir_ino, ent_name) catch return;
+                rep.deleted += 1;
+                stats.external_deleted.inc();
+                if (self.inval_fn) |cb| cb(self.inval_ctx.?, ino);
+            },
+            .tombstone => {
+                if (self.fs.markBindingOrphaned(io, ino) catch false) {
+                    rep.tombstoned += 1;
+                    stats.external_tombstoned.inc();
+                    if (self.inval_fn) |cb| cb(self.inval_ctx.?, ino);
+                }
+            },
+            .keep => {
+                log.warn("reconcile orphan detected on backend={s} ino={d} name='{s}' phys='{s}': policy=keep (preserving TiKV entry)", .{
+                    be.config.name, ino, ent_name, b.physical_key,
+                });
+                rep.orphans_detected += 1;
+                stats.external_orphaned.inc();
+            },
+        }
+    }
+
+    fn handleVanishedDirRecursive(
+        self: *const Reconciler,
+        io: Io,
+        be: *const posix_fs.MountedBackendEntry,
+        parent_ino: u64,
+        dir_name: []const u8,
+        dir_ino: u64,
+        depth: u8,
+        can_rmdir: bool,
+        rep: *ReconcileReport,
+    ) errors.Error!void {
+        if (depth > 32) return;
+        var children = self.readdirAll(io, dir_ino) catch return;
+        defer children.deinit(self.gpa);
+
+        for (children.entries.items) |child| {
+            if (std.mem.eql(u8, child.name, ".") or std.mem.eql(u8, child.name, "..")) continue;
+            if (child.file_type == linux.DT.REG) {
+                try self.handleOrphanedFile(io, be, dir_ino, child.name, child.ino, rep);
+            } else if (child.file_type == linux.DT.DIR) {
+                const cst = self.fs.getattr(io, child.ino) catch continue;
+                if (cst.rec.backend_id != be.config.backend_id) continue;
+                try self.handleVanishedDirRecursive(io, be, dir_ino, child.name, child.ino, depth + 1, can_rmdir, rep);
+            }
+        }
+
+        if (can_rmdir and be.config.orphan_policy == .prune) {
+            if (self.fs.rmdir(io, parent_ino, dir_name)) |_| {
+                rep.deleted += 1;
+                stats.external_deleted.inc();
+                if (self.inval_fn) |cb| cb(self.inval_ctx.?, dir_ino);
+            } else |_| {}
         }
     }
 
@@ -425,6 +555,17 @@ pub const Reconciler = struct {
         if (!std.mem.eql(u8, b.physical_key, rel_path)) return;
         // Skip files actively open for fast-path local I/O on this client.
         if (self.fs.isOpen(io, existing.ino)) return;
+
+        // If this inode was previously flagged as an orphaned tombstone and its
+        // native backing file reappeared, auto-heal it atomically!
+        if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) {
+            if (try self.fs.healBindingOrphaned(io, existing.ino, nstat)) {
+                rep.healed += 1;
+                stats.external_healed.inc();
+                if (self.inval_fn) |cb| cb(self.inval_ctx.?, existing.ino);
+            }
+            return;
+        }
 
         const etag_changed = nstat.etag().len > 0 and b.etag.len > 0 and !std.mem.eql(u8, nstat.etag(), b.etag);
         const size_changed = nstat.size != b.backend_size;
@@ -1129,6 +1270,183 @@ test "Reconciler S3 O(1) rename safety: renamed S3 dir/file neither resurrects p
     const st_ext = try fs.resolvePath(io, "/obj/extdir/extfile.bin");
     const n4 = try fs.read(io, st_ext.ino, 0, &buf);
     try testing.expectEqualStrings("from-s3-external", buf[0..n4]);
+}
+
+test "Reconciler: orphan policies (prune recursive dir, tombstone + auto-heal, keep) & >1024 pagination" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+    const fsck_mod = @import("../fs/fsck.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    // --- 1. OrphanPolicy.prune: recursive nested directory delete + >1024 pagination ---
+    {
+        var kv = mem_kv.MemKvStore.init(gpa);
+        defer kv.deinit();
+        const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x81));
+        const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+        try cp.initCluster(io, kp, &.{}, now);
+        try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+            .backend_id = 1,
+            .kind = .mounted,
+            .orphan_policy = .prune,
+            .name = "local-prune",
+            .mount_prefix = "/local",
+            .target = root_abs,
+        }, now);
+        const pol = try cp.loadVerifiedPolicy(io, 1, now);
+        var bes = try cp.loadVerifiedBackends(io, &pol, now);
+        defer bes.deinit(gpa);
+        var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x8101, rbac.ROOT_ADMIN_ID, pol);
+        defer fs.deinit();
+        const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
+        try fs.attachBackend(bes.items[0], mb.backend());
+
+        const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+        const d_loc = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+        const d_sub = try fs.mkdir(io, ctx, d_loc.ino, "gone_tree", 0o755);
+        const d_deep = try fs.mkdir(io, ctx, d_sub.ino, "nested", 0o755);
+        const f_deep = try fs.create(io, ctx, d_deep.ino, "leaf.bin", 0o100644, 0);
+        _ = try fs.write(io, f_deep.ino, 0, "deep-payload", false);
+        try fs.setMetaBatch(io, f_deep.ino, &.{.{ .key = "project", .value = "prune-test" }});
+
+        // Also create 1,060 files in a flat dir (> 1,024 single page) and delete one externally!
+        const d_big = try fs.mkdir(io, ctx, d_loc.ino, "bigdir", 0o755);
+        var nb: [32]u8 = undefined;
+        for (0..1060) |i| {
+            const nm = std.fmt.bufPrint(&nb, "f_{d:0>4}.dat", .{i}) catch unreachable;
+            _ = try fs.create(io, ctx, d_big.ino, nm, 0o100644, 0);
+        }
+
+        // Externally rm -rf gone_tree AND externally delete bigdir/f_1055.dat!
+        try tmp.dir.deleteTree(io, "gone_tree");
+        try tmp.dir.deleteFile(io, "bigdir/f_1055.dat");
+
+        const rep = try Reconciler.init(gpa, fs).scanAll(io, null);
+        // leaf.bin + nested + gone_tree + f_1055.dat = 4 deletions!
+        try testing.expectEqual(@as(u64, 4), rep.deleted);
+        try testing.expectError(error.FileNotFound, fs.resolvePath(io, "/local/gone_tree"));
+        try testing.expectError(error.FileNotFound, fs.resolvePath(io, "/local/bigdir/f_1055.dat"));
+        // Metadata index was cleaned atomically too!
+        var sr = try fs.searchMeta(io, gpa, "project:prune-test", .{});
+        defer sr.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), sr.hits.items.len);
+        try testing.expect((try fsck_mod.Fsck.init(gpa, fs).run(io, false)).isClean());
+
+        try tmp.dir.deleteTree(io, "bigdir");
+    }
+
+    // --- 2. OrphanPolicy.tombstone: preserves metadata, flags _orphaned:true, ESTALE on read, auto-heals on restore ---
+    {
+        var kv = mem_kv.MemKvStore.init(gpa);
+        defer kv.deinit();
+        const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x82));
+        const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+        try cp.initCluster(io, kp, &.{}, now);
+        try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+            .backend_id = 1,
+            .kind = .mounted,
+            .orphan_policy = .tombstone,
+            .name = "local-tomb",
+            .mount_prefix = "/local",
+            .target = root_abs,
+        }, now);
+        const pol = try cp.loadVerifiedPolicy(io, 1, now);
+        var bes = try cp.loadVerifiedBackends(io, &pol, now);
+        defer bes.deinit(gpa);
+        var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x8201, rbac.ROOT_ADMIN_ID, pol);
+        defer fs.deinit();
+        const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
+        try fs.attachBackend(bes.items[0], mb.backend());
+
+        const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+        const d_loc = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+        const f = try fs.create(io, ctx, d_loc.ino, "genome.bam", 0o100644, 0);
+        _ = try fs.write(io, f.ino, 0, "bam-v1", false);
+        try fs.setMetaBatch(io, f.ino, &.{
+            .{ .key = "cohort", .value = "oncology" },
+            .{ .key = "ref", .value = "GRCh38" },
+        });
+
+        // External delete directly on backing FS!
+        try tmp.dir.deleteFile(io, "genome.bam");
+        const rep1 = try Reconciler.init(gpa, fs).scanAll(io, null);
+        try testing.expectEqual(@as(u64, 1), rep1.tombstoned);
+        try testing.expectEqual(@as(u64, 0), rep1.deleted);
+
+        // Inode & ALL user metadata remain intact AND `_orphaned:true` is searchable!
+        const st_tomb = try fs.resolvePath(io, "/local/genome.bam");
+        try testing.expectEqual(f.ino, st_tomb.ino);
+        const cohort = try fs.getMeta(io, gpa, f.ino, "cohort");
+        defer gpa.free(cohort);
+        try testing.expectEqualStrings("oncology", cohort);
+        var sr_orph = try fs.searchMeta(io, gpa, "cohort:oncology AND _orphaned:true", .{});
+        defer sr_orph.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), sr_orph.hits.items.len);
+
+        // Opening or reading the tombstone fails loud with ESTALE!
+        var rbuf: [32]u8 = undefined;
+        try testing.expectError(error.StaleHandle, fs.open(io, f.ino, false));
+        try testing.expectError(error.StaleHandle, fs.read(io, f.ino, 0, &rbuf));
+
+        // Second scan is idempotent (doesn't re-count already-tombstoned file).
+        const rep2 = try Reconciler.init(gpa, fs).scanAll(io, null);
+        try testing.expectEqual(@as(u64, 0), rep2.tombstoned);
+
+        // Restore the backing file -> Reconciler AUTO-HEALS tombstone & removes `_orphaned`!
+        try tmp.dir.writeFile(io, .{ .sub_path = "genome.bam", .data = "bam-restored-v2" });
+        const rep3 = try Reconciler.init(gpa, fs).scanAll(io, null);
+        try testing.expectEqual(@as(u64, 1), rep3.healed);
+        const n_read = try fs.read(io, f.ino, 0, &rbuf);
+        try testing.expectEqualStrings("bam-restored-v2", rbuf[0..n_read]);
+        var sr_after = try fs.searchMeta(io, gpa, "_orphaned:true", .{});
+        defer sr_after.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), sr_after.hits.items.len);
+        try tmp.dir.deleteFile(io, "genome.bam");
+    }
+
+    // --- 3. OrphanPolicy.keep: alert-only, never mutates TiKV ---
+    {
+        var kv = mem_kv.MemKvStore.init(gpa);
+        defer kv.deinit();
+        const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x83));
+        const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+        try cp.initCluster(io, kp, &.{}, now);
+        try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+            .backend_id = 1,
+            .kind = .mounted,
+            .orphan_policy = .keep,
+            .name = "local-keep",
+            .mount_prefix = "/local",
+            .target = root_abs,
+        }, now);
+        const pol = try cp.loadVerifiedPolicy(io, 1, now);
+        var bes = try cp.loadVerifiedBackends(io, &pol, now);
+        defer bes.deinit(gpa);
+        var fs = try posix_fs.PosixFs.init(gpa, kv.metaStore(), 1, 0x8301, rbac.ROOT_ADMIN_ID, pol);
+        defer fs.deinit();
+        const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
+        try fs.attachBackend(bes.items[0], mb.backend());
+
+        const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+        const d_loc = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+        const f = try fs.create(io, ctx, d_loc.ino, "critical.dat", 0o100644, 0);
+        _ = try fs.write(io, f.ino, 0, "important", false);
+        try tmp.dir.deleteFile(io, "critical.dat");
+
+        const rep = try Reconciler.init(gpa, fs).scanAll(io, null);
+        try testing.expectEqual(@as(u64, 1), rep.orphans_detected);
+        try testing.expectEqual(@as(u64, 0), rep.deleted);
+        try testing.expectEqual(@as(u64, 0), rep.tombstoned);
+        // TiKV entry & binding flags untouched!
+        const b = (try fs.getBindingOwned(io, gpa, f.ino)).?;
+        defer b.deinit(gpa);
+        try testing.expectEqual(@as(u32, 0), b.flags & keyspace.BINDING_FLAG_ORPHANED);
+    }
 }
 
 test {

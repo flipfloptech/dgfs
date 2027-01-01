@@ -553,6 +553,10 @@ pub const BINDING_FLAG_COW_SHARED: u32 = 1 << 2;
 pub const BINDING_FLAG_ESCAPED_NAME: u32 = 1 << 3;
 /// POSIX metadata (`mode`/`uid`/`gid`) updated in TiKV and awaiting S3 `x-amz-meta-dgfs-*` sync.
 pub const BINDING_FLAG_DIRTY_META: u32 = 1 << 4;
+/// Backing native file/object vanished externally under `OrphanPolicy.tombstone`:
+/// TiKV inode & unlimited `key:value` metadata stay intact (`_orphaned:true`),
+/// data open/read fails loud with `ESTALE`, and restoring the native file auto-heals it.
+pub const BINDING_FLAG_ORPHANED: u32 = 1 << 5;
 
 /// True iff `rel_path` cannot safely be used verbatim as an S3 object key:
 /// exceeds 960 bytes (near S3's 1024-byte key limit), contains an ASCII control

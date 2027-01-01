@@ -129,14 +129,20 @@ sudo dgfs backend add \
   --id 2 --name nfs-shared --kind nfs \
   --prefix /nfs --target /mnt/nfs-backend
 
-# Backend #3: S3 / RustFS bucket mounted at /s3
+# Backend #3: S3 / RustFS bucket mounted at /s3 (with optional --orphan-policy prune|tombstone|keep)
 sudo dgfs backend add \
   --pd "$PD" --ns "$NS" --admin-key /etc/dgfs/admin.key \
   --id 3 --name rustfs-s3 --kind s3 \
   --prefix /s3 --target http://10.60.0.11:9000/dgfs-s3 \
-  --cred /etc/dgfs/rustfs.cred
+  --cred /etc/dgfs/rustfs.cred \
+  --orphan-policy tombstone
 
-# List verified backends
+# Update a backend's orphan or conflict policy at any time (Ed25519-signed):
+sudo dgfs backend policy \
+  --pd "$PD" --ns "$NS" --admin-key /etc/dgfs/admin.key \
+  --id 2 --orphan-policy tombstone --conflict quarantine
+
+# List verified backends (or run `dgfs backend list` with zero flags inside /mnt/dgfs)
 dgfs backend list --pd "$PD" --ns "$NS" --cluster-pubkey "$CLUSTER_PUBKEY"
 ```
 
@@ -316,6 +322,11 @@ dgfs status
 dgfs fsck
 # Auto-repair quota drift or stale/missing metadata index entries:
 dgfs fsck --repair
+# Explicitly reap confirmed-missing orphaned backing files & tombstones:
+dgfs fsck --prune-orphans
+
+# Find tombstoned orphaned files whose backing objects disappeared (preserving all key:value metadata!):
+dgfs search '_orphaned:true' --show-meta
 
 # Quick metadata + sequential throughput sanity benchmark
 dgfs bench /mnt/dgfs/local --files 200 --size-mb 32

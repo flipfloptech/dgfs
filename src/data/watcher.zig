@@ -31,9 +31,14 @@ pub const stats = struct {
     pub var watch_sweeps: counters.ShardedCounter = .{};
 };
 
+const MAX_INOTIFY_WATCHES: usize = 4096;
+const MAX_WATCH_DEPTH: u8 = 32;
+const WATCH_MASK: u32 = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.MOVED_FROM | linux.IN.DELETE | linux.IN.CREATE;
+
 const WatchMap = struct {
     wd: i32,
     backend_id: u32,
+    dir_path: []u8,
 };
 
 pub const ExternalWatcher = struct {
@@ -74,21 +79,11 @@ pub const ExternalWatcher = struct {
         const ifd_rc = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
         if (linux.errno(ifd_rc) == .SUCCESS) {
             self.inotify_fd = @intCast(ifd_rc);
-            const mask: u32 = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.MOVED_FROM | linux.IN.DELETE | linux.IN.CREATE;
             for (self.fs.backends.items) |be| {
                 if (be.config.kind != .mounted) continue;
                 if (be.driver.capabilities().is_remote) continue;
                 if (be.config.target.len == 0 or be.config.target.len >= linux.PATH_MAX) continue;
-                var pz: [linux.PATH_MAX]u8 = undefined;
-                @memcpy(pz[0..be.config.target.len], be.config.target);
-                pz[be.config.target.len] = 0;
-                const wd_rc = linux.inotify_add_watch(self.inotify_fd, @ptrCast(&pz), mask);
-                if (linux.errno(wd_rc) == .SUCCESS) {
-                    self.watches.append(self.gpa, .{
-                        .wd = @intCast(wd_rc),
-                        .backend_id = be.config.backend_id,
-                    }) catch {};
-                }
+                self.addWatchRecursive(be.config.backend_id, be.config.target, 0);
             }
         }
 
@@ -115,13 +110,105 @@ pub const ExternalWatcher = struct {
             _ = linux.close(self.inotify_fd);
             self.inotify_fd = -1;
         }
+        for (self.watches.items) |w| self.gpa.free(w.dir_path);
         self.watches.deinit(self.gpa);
         self.watches = .empty;
     }
 
-    fn backendForWd(self: *const ExternalWatcher, wd: i32) ?u32 {
-        for (self.watches.items) |w| if (w.wd == wd) return w.backend_id;
+    fn findWatchIndex(self: *const ExternalWatcher, wd: i32) ?usize {
+        for (self.watches.items, 0..) |w, i| if (w.wd == wd) return i;
         return null;
+    }
+
+    fn isPathWatched(self: *const ExternalWatcher, path: []const u8) bool {
+        for (self.watches.items) |w| if (std.mem.eql(u8, w.dir_path, path)) return true;
+        return false;
+    }
+
+    fn isInternalName(name: []const u8) bool {
+        return std.mem.eql(u8, name, ".") or
+            std.mem.eql(u8, name, "..") or
+            std.mem.eql(u8, name, identity_mod.STAMP_FILENAME) or
+            std.mem.startsWith(u8, name, ".dgfs-backend-id.tmp.") or
+            std.mem.startsWith(u8, name, ".dgfs-obj-") or
+            std.mem.eql(u8, name, ".dgfs-long") or
+            std.mem.indexOf(u8, name, ".gfs-conflict-") != null;
+    }
+
+    fn addWatchRecursive(self: *ExternalWatcher, backend_id: u32, dir_path: []const u8, depth: u8) void {
+        if (self.inotify_fd < 0) return;
+        if (depth > MAX_WATCH_DEPTH or self.watches.items.len >= MAX_INOTIFY_WATCHES) return;
+        if (dir_path.len == 0 or dir_path.len >= linux.PATH_MAX) return;
+        if (self.isPathWatched(dir_path)) return;
+
+        var pz: [linux.PATH_MAX]u8 = undefined;
+        @memcpy(pz[0..dir_path.len], dir_path);
+        pz[dir_path.len] = 0;
+
+        const wd_rc = linux.inotify_add_watch(self.inotify_fd, @ptrCast(&pz), WATCH_MASK);
+        if (linux.errno(wd_rc) != .SUCCESS) return;
+        const wd: i32 = @intCast(wd_rc);
+
+        if (self.findWatchIndex(wd) == null) {
+            const dup = self.gpa.dupe(u8, dir_path) catch return;
+            self.watches.append(self.gpa, .{
+                .wd = wd,
+                .backend_id = backend_id,
+                .dir_path = dup,
+            }) catch {
+                self.gpa.free(dup);
+                return;
+            };
+        }
+
+        // Recursively descend into existing subdirectories (`O_NOFOLLOW` prevents symlink loops!).
+        const fd_rc = linux.openat(linux.AT.FDCWD, @ptrCast(&pz), .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) return;
+        const dir_fd: linux.fd_t = @intCast(fd_rc);
+        defer _ = linux.close(dir_fd);
+
+        var subdirs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (subdirs.items) |s| self.gpa.free(s);
+            subdirs.deinit(self.gpa);
+        }
+
+        var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+        while (true) {
+            const nread = linux.getdents64(dir_fd, &buf, buf.len);
+            if (linux.errno(nread) != .SUCCESS or nread == 0) break;
+            var pos: usize = 0;
+            while (pos < nread) {
+                const ent: *const linux.dirent64 = @ptrCast(@alignCast(&buf[pos]));
+                const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
+                const name = std.mem.span(name_ptr);
+                var is_dir = (ent.type == linux.DT.DIR);
+                if (ent.type == linux.DT.UNKNOWN and !isInternalName(name)) {
+                    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+                    if (linux.errno(linux.statx(dir_fd, name_ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stx)) == .SUCCESS) {
+                        is_dir = (stx.mode & linux.S.IFMT) == linux.S.IFDIR;
+                    }
+                }
+                if (is_dir and !isInternalName(name)) {
+                    const child_path = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_path, "/"), name }) catch break;
+                    subdirs.append(self.gpa, child_path) catch {
+                        self.gpa.free(child_path);
+                        break;
+                    };
+                }
+                pos += ent.reclen;
+            }
+        }
+
+        for (subdirs.items) |sub| {
+            if (self.watches.items.len >= MAX_INOTIFY_WATCHES) break;
+            self.addWatchRecursive(backend_id, sub, depth + 1);
+        }
     }
 
     fn runLoop(self: *ExternalWatcher) void {
@@ -155,20 +242,40 @@ pub const ExternalWatcher = struct {
                             const step = @sizeOf(linux.inotify_event) + ev.len;
                             if (pos + step > n) break;
 
+                            if ((ev.mask & linux.IN.IGNORED) != 0) {
+                                if (self.findWatchIndex(ev.wd)) |wi| {
+                                    self.gpa.free(self.watches.items[wi].dir_path);
+                                    _ = self.watches.swapRemove(wi);
+                                }
+                                pos += step;
+                                continue;
+                            }
+
                             var skip = false;
-                            const bid_opt = self.backendForWd(ev.wd);
+                            const wi_opt = self.findWatchIndex(ev.wd);
+                            const bid_opt: ?u32 = if (wi_opt) |wi| self.watches.items[wi].backend_id else null;
+                            var name_slice: []const u8 = "";
                             if (ev.len > 0) {
                                 const name_raw = ev_buf[pos + @sizeOf(linux.inotify_event) .. pos + step];
                                 const nul = std.mem.indexOfScalar(u8, name_raw, 0) orelse name_raw.len;
-                                const name = name_raw[0..nul];
-                                if (std.mem.eql(u8, name, identity_mod.STAMP_FILENAME) or
-                                    std.mem.startsWith(u8, name, ".dgfs-backend-id.tmp.") or
-                                    std.mem.startsWith(u8, name, ".dgfs-obj-") or
-                                    std.mem.indexOf(u8, name, ".gfs-conflict-") != null)
-                                {
+                                name_slice = name_raw[0..nul];
+                                if (isInternalName(name_slice)) {
                                     skip = true;
                                 } else if (bid_opt) |bid| {
-                                    if (self.fs.wasRecentlyMutatedByGfs(bid, name)) skip = true;
+                                    // Dynamically watch newly created subdirectories even when created by dgfs!
+                                    if ((ev.mask & linux.IN.ISDIR) != 0 and (ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO)) != 0) {
+                                        if (wi_opt) |wi| {
+                                            const sub_path = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{
+                                                std.mem.trimEnd(u8, self.watches.items[wi].dir_path, "/"),
+                                                name_slice,
+                                            }) catch null;
+                                            if (sub_path) |sp| {
+                                                defer self.gpa.free(sp);
+                                                self.addWatchRecursive(bid, sp, 0);
+                                            }
+                                        }
+                                    }
+                                    if (self.fs.wasRecentlyMutatedByGfs(bid, name_slice)) skip = true;
                                 }
                             }
                             if (!skip) {
@@ -293,4 +400,27 @@ test "ExternalWatcher: real Linux inotify detects native external write and inge
         }
     }
     try testing.expect(found);
+
+    // Recursive subdirectory watch: create nested dir/file via dgfs, then delete natively ->
+    // watcher automatically registers nested watch and prunes vanished file from TiKV!
+    const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+    const sub = try fs.mkdir(io, ctx, d.ino, "subwatch", 0o755);
+    const f_sub = try fs.create(io, ctx, sub.ino, "vanish.bin", 0o100644, 0);
+    _ = try fs.write(io, f_sub.ino, 0, "soon-gone", false);
+    // Give watcher a moment to pick up the IN_CREATE|IN_ISDIR event on subwatch.
+    io.sleep(Io.Duration.fromMilliseconds(150), .awake) catch {};
+    try tmp.dir.deleteFile(io, "subwatch/vanish.bin");
+
+    var pruned = false;
+    for (0..40) |_| {
+        if (fs.lookup(io, sub.ino, "vanish.bin")) |_| {
+            io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch {};
+        } else |err| {
+            if (err == error.FileNotFound) {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    try testing.expect(pruned);
 }

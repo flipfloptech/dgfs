@@ -40,6 +40,7 @@ const quota_mod = @import("quota.zig");
 pub const XATTR_PARENT = "system.gfs.parent";
 pub const XATTR_SYMLINK = "system.gfs.symlink";
 pub const XATTR_CAPABILITY = "security.capability";
+pub const META_KEY_ORPHANED = "_orphaned";
 
 pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
@@ -693,10 +694,33 @@ pub const PosixFs = struct {
     }
 
     fn getDirPath(self: *PosixFs, io: Io, dir_ino: u64) errors.Error![]u8 {
-        self.path_mu.lockUncancelable(io);
-        defer self.path_mu.unlock(io);
-        if (self.dir_paths.get(dir_ino)) |p| {
-            return self.gpa.dupe(u8, p) catch return error.OutOfMemory;
+        {
+            self.path_mu.lockUncancelable(io);
+            defer self.path_mu.unlock(io);
+            if (self.dir_paths.get(dir_ino)) |p| {
+                return self.gpa.dupe(u8, p) catch return error.OutOfMemory;
+            }
+        }
+        if (dir_ino != keyspace.ROOT_INO) {
+            // Cold-cache fallback (e.g. fresh `dgfs fsck --prune-orphans` CLI process or
+            // `open_by_handle_at` export handle): resolve canonical path from TiKV's
+            // durable `XATTR_PARENT` chain and cache it!
+            if (self.store.begin(io, .{})) |tx_val| {
+                var tx = tx_val;
+                defer tx.deinit();
+                var cache: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+                defer {
+                    var it = cache.valueIterator();
+                    while (it.next()) |v| self.gpa.free(v.*);
+                    cache.deinit(self.gpa);
+                }
+                if (self.resolveDirPathInTx(&tx, dir_ino, &cache)) |resolved_opt| {
+                    if (resolved_opt) |resolved| {
+                        self.recordDirPath(io, dir_ino, resolved) catch {};
+                        return self.gpa.dupe(u8, resolved) catch return error.OutOfMemory;
+                    }
+                } else |_| {}
+            } else |_| {}
         }
         return self.gpa.dupe(u8, "/") catch return error.OutOfMemory;
     }
@@ -3980,6 +4004,7 @@ pub const PosixFs = struct {
         errdefer if (preloaded_exts) |*e| e.deinit(self.gpa);
         if (raw_b) |rb| {
             if (keyspace.BackendBinding.decode(rb)) |b| {
+                if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) return error.StaleHandle;
                 if ((b.flags & keyspace.BINDING_FLAG_DIRTY_OVERLAY) != 0 and self.wal != null) {
                     if (self.findBackendById(b.backend_id)) |be| {
                         if (!be.driver.capabilities().supports_random_write) {
@@ -4397,6 +4422,7 @@ pub const PosixFs = struct {
         };
         defer self.gpa.free(raw_b);
         const b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+        if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) return error.StaleHandle;
         try self.checkMountPerm(rbac.PERM_MOUNT_RO, null, b.backend_id);
         const be = self.findBackendById(b.backend_id) orelse return error.BackendTemporarilyUnavailable;
         var out_n: usize = max_read;
@@ -4536,6 +4562,7 @@ pub const PosixFs = struct {
             const raw_b = (try self.loadBindingRaw(&tx, ino)) orelse return error.InputOutput;
             defer self.gpa.free(raw_b);
             var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+            if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) return error.StaleHandle;
             if ((b.flags & keyspace.BINDING_FLAG_COW_SHARED) != 0 and !cow_broken) {
                 // Lazy CoW break (saves a full TiKV transaction on every non-CoW write!).
                 cow_broken = true;
@@ -4954,6 +4981,78 @@ pub const PosixFs = struct {
             .desired_path = dp,
             .etag = et,
         };
+    }
+
+    /// Mark an inode whose native backing file vanished externally as a
+    /// `BINDING_FLAG_ORPHANED` tombstone (preserving inode + all user `key:value`
+    /// metadata and indexing `_orphaned:true` atomically in the same TiKV tx).
+    /// Returns `true` iff this call transitioned the inode from healthy -> orphaned.
+    pub fn markBindingOrphaned(self: *PosixFs, io: Io, ino: u64) errors.Error!bool {
+        self.lockTreeShared(io);
+        defer self.unlockTreeShared(io);
+        var tx = try self.store.begin(io, .{ .pessimistic = true });
+        defer tx.deinit();
+        const ik = keyspace.inodeKey(self.ns_id, ino);
+        const bk = keyspace.bindingKey(self.ns_id, ino);
+        try tx.lockKeys(self.gpa, &.{ &ik, &bk });
+
+        var rec = try self.loadInode(&tx, ino);
+        const raw_b = (try self.loadBindingRaw(&tx, ino)) orelse return false;
+        defer self.gpa.free(raw_b);
+        var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+        if ((b.flags & (keyspace.BINDING_FLAG_DIRTY_OVERLAY | keyspace.BINDING_FLAG_RENAME_PENDING)) != 0) return false;
+        if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) != 0) return false;
+
+        b.flags |= keyspace.BINDING_FLAG_ORPHANED;
+        try self.saveBindingInTx(&tx, ino, b);
+        var nbuf: [256]u8 = undefined;
+        const full_name = try formatMetaXattrName(META_KEY_ORPHANED, &nbuf);
+        try self.putXattrInTx(&tx, ino, full_name, "true", 0);
+        rec.ctime_ns = nowNs();
+        try self.saveInode(&tx, ino, rec);
+        _ = try tx.commit();
+        self.invalidateOpenFile(io, ino);
+        return true;
+    }
+
+    /// Auto-heal an orphaned tombstone when its native backing file reappears:
+    /// clears `BINDING_FLAG_ORPHANED`, refreshes size/mtime/ETag, and removes
+    /// `_orphaned` from xattrs & inverted search indices atomically.
+    pub fn healBindingOrphaned(self: *PosixFs, io: Io, ino: u64, nstat: backend_mod.NativeStat) errors.Error!bool {
+        self.lockTreeShared(io);
+        defer self.unlockTreeShared(io);
+        var tx = try self.store.begin(io, .{ .pessimistic = true });
+        defer tx.deinit();
+        const ik = keyspace.inodeKey(self.ns_id, ino);
+        const bk = keyspace.bindingKey(self.ns_id, ino);
+        try tx.lockKeys(self.gpa, &.{ &ik, &bk });
+
+        var rec = try self.loadInode(&tx, ino);
+        const raw_b = (try self.loadBindingRaw(&tx, ino)) orelse return false;
+        defer self.gpa.free(raw_b);
+        var b = keyspace.BackendBinding.decode(raw_b) catch return error.Corrupt;
+        if ((b.flags & keyspace.BINDING_FLAG_ORPHANED) == 0) return false;
+
+        const now = nowNs();
+        b.flags &= ~keyspace.BINDING_FLAG_ORPHANED;
+        b.backend_size = nstat.size;
+        if (nstat.mtime_ns > 0) b.backend_mtime_ns = nstat.mtime_ns;
+        b.etag = nstat.etag();
+        try self.saveBindingInTx(&tx, ino, b);
+
+        var nbuf: [256]u8 = undefined;
+        const full_name = try formatMetaXattrName(META_KEY_ORPHANED, &nbuf);
+        self.removeXattrInTx(&tx, ino, full_name) catch {};
+
+        rec.size = nstat.size;
+        rec.alloc_bytes = nstat.size;
+        rec.size_epoch += 1;
+        if (nstat.mtime_ns > 0) rec.mtime_ns = nstat.mtime_ns;
+        rec.ctime_ns = now;
+        try self.saveInode(&tx, ino, rec);
+        _ = try tx.commit();
+        self.invalidateOpenFile(io, ino);
+        return true;
     }
 
     /// List all user-visible `(name, value)` extended attributes for Inspector display.
@@ -6546,11 +6645,17 @@ test "PosixFs generic/003 regression: relatime, strictatime, noatime, nodiratime
     try testing.expectEqual(before1.rec.mtime_ns, after1.rec.mtime_ns);
 
     // 2. relatime: second read (atime > mtime && atime > ctime && age < 24h) MUST NOT change atime!
+    //    Ensure atime is strictly > ctime (independent of 1ms CLOCK_REALTIME_COARSE tick boundaries).
+    _ = try fs.setattr(io, f1.ino, .{
+        .valid = FATTR_ATIME,
+        .atime_ns = PosixFs.nowNs() + 5 * std.time.ns_per_s,
+    });
+    const before2 = try fs.getattr(io, f1.ino);
     try fs.open(io, f1.ino, false);
     _ = try fs.read(io, f1.ino, 0, &rbuf);
     try fs.release(io, f1.ino);
     const after2 = try fs.getattr(io, f1.ino);
-    try testing.expectEqual(after1.rec.atime_ns, after2.rec.atime_ns);
+    try testing.expectEqual(before2.rec.atime_ns, after2.rec.atime_ns);
 
     // 3. noatime: even with atime <= mtime, read MUST NOT update atime!
     fs.atime_mode = .noatime;

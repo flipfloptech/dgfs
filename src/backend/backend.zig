@@ -66,6 +66,37 @@ pub const ConflictPolicy = enum(u8) {
     }
 };
 
+/// Action taken when a clean native file/directory disappears directly from
+/// a backing filesystem (Local, NFS, SMB, or S3) outside `dgfs`:
+///   - `prune` (0, default): atomically remove vanished clean files & empty
+///     vanished dirs from TiKV (cleaning dentries, bindings, xattrs, search indices).
+///   - `tombstone` (1): keep inode & all `key:value` metadata intact, flag
+///     `BINDING_FLAG_ORPHANED` + `_orphaned:true` (searchable, `ESTALE` on read),
+///     and auto-heal if the backing file reappears.
+///   - `keep` (2): never auto-mutate TiKV; log & count `external_orphaned` alerts
+///     until an operator explicitly runs `dgfs fsck --prune-orphans`.
+pub const OrphanPolicy = enum(u8) {
+    prune = 0,
+    tombstone = 1,
+    keep = 2,
+
+    pub fn fromByte(b: u8) ?OrphanPolicy {
+        return switch (b) {
+            0 => .prune,
+            1 => .tombstone,
+            2 => .keep,
+            else => null,
+        };
+    }
+
+    pub fn parseName(s: []const u8) ?OrphanPolicy {
+        if (std.ascii.eqlIgnoreCase(s, "prune")) return .prune;
+        if (std.ascii.eqlIgnoreCase(s, "tombstone")) return .tombstone;
+        if (std.ascii.eqlIgnoreCase(s, "keep")) return .keep;
+        return null;
+    }
+};
+
 pub const BackendState = enum(u8) {
     active = 0,
     draining = 1,
@@ -280,7 +311,9 @@ pub const BackendConfigWire = extern struct {
     conflict_policy: u8,
     state: u8,
     write_exclusive: u8,
-    reserved0: [3]u8,
+    /// `OrphanPolicy` (byte 5; 0 = `.prune` for 100% backward compatibility with v2 records).
+    orphan_policy: u8,
+    reserved0: [2]u8,
     backend_id_le: [4]u8,
     revalidate_ms_le: [4]u8,
     /// Cryptographic 128-bit backend volume UUID (`.dgfs-backend-id`); zero = unpinned.
@@ -313,6 +346,7 @@ pub const BackendConfig = struct {
     backend_id: u32,
     kind: BackendKind,
     conflict_policy: ConflictPolicy = .gfs_wins,
+    orphan_policy: OrphanPolicy = .prune,
     state: BackendState = .active,
     write_exclusive: bool = false,
     revalidate_ms: u32 = 1000,
@@ -343,6 +377,7 @@ pub const BackendConfig = struct {
             .conflict_policy = @backingInt(self.conflict_policy),
             .state = @backingInt(self.state),
             .write_exclusive = if (self.write_exclusive) 1 else 0,
+            .orphan_policy = @backingInt(self.orphan_policy),
             .reserved0 = @splat(0),
             .backend_id_le = intToLe(u32, self.backend_id),
             .revalidate_ms_le = intToLe(u32, self.revalidate_ms),
@@ -378,12 +413,13 @@ pub const BackendConfig = struct {
         var hdr: BackendConfigWire = undefined;
         @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(BackendConfigWire)]);
         if (hdr.version != CONFIG_VERSION) return error.UnsupportedVersion;
-        if (hdr.reserved0[0] != 0 or hdr.reserved0[1] != 0 or hdr.reserved0[2] != 0) return error.InvalidEnum;
+        if (hdr.reserved0[0] != 0 or hdr.reserved0[1] != 0) return error.InvalidEnum;
         for (hdr.reserved1) |r| if (r != 0) return error.InvalidEnum;
         if (hdr.write_exclusive > 1) return error.InvalidEnum;
 
         const kind = BackendKind.fromByte(hdr.kind) orelse return error.InvalidEnum;
         const policy = ConflictPolicy.fromByte(hdr.conflict_policy) orelse return error.InvalidEnum;
+        const orphan_policy = OrphanPolicy.fromByte(hdr.orphan_policy) orelse return error.InvalidEnum;
         const state = BackendState.fromByte(hdr.state) orelse return error.InvalidEnum;
 
         const name_len: usize = leToInt(u16, hdr.name_len_le);
@@ -418,6 +454,7 @@ pub const BackendConfig = struct {
             .backend_id = leToInt(u32, hdr.backend_id_le),
             .kind = kind,
             .conflict_policy = policy,
+            .orphan_policy = orphan_policy,
             .state = state,
             .write_exclusive = hdr.write_exclusive == 1,
             .revalidate_ms = leToInt(u32, hdr.revalidate_ms_le),
@@ -435,6 +472,7 @@ pub const OwnedBackendConfig = struct {
     backend_id: u32,
     kind: BackendKind,
     conflict_policy: ConflictPolicy,
+    orphan_policy: OrphanPolicy = .prune,
     state: BackendState,
     write_exclusive: bool,
     revalidate_ms: u32,
@@ -459,6 +497,7 @@ pub const OwnedBackendConfig = struct {
             .backend_id = v.backend_id,
             .kind = v.kind,
             .conflict_policy = v.conflict_policy,
+            .orphan_policy = v.orphan_policy,
             .state = v.state,
             .write_exclusive = v.write_exclusive,
             .revalidate_ms = v.revalidate_ms,
@@ -476,6 +515,7 @@ pub const OwnedBackendConfig = struct {
             .backend_id = self.backend_id,
             .kind = self.kind,
             .conflict_policy = self.conflict_policy,
+            .orphan_policy = self.orphan_policy,
             .state = self.state,
             .write_exclusive = self.write_exclusive,
             .revalidate_ms = self.revalidate_ms,
@@ -520,6 +560,7 @@ test "BackendConfig wire codec round-trips and detects tampering" {
         .backend_id = 3,
         .kind = .mounted,
         .conflict_policy = .quarantine,
+        .orphan_policy = .tombstone,
         .state = .active,
         .write_exclusive = false,
         .revalidate_ms = 500,
@@ -536,6 +577,7 @@ test "BackendConfig wire codec round-trips and detects tampering" {
     try testing.expectEqual(cfg.backend_id, dec.backend_id);
     try testing.expectEqual(cfg.kind, dec.kind);
     try testing.expectEqual(cfg.conflict_policy, dec.conflict_policy);
+    try testing.expectEqual(cfg.orphan_policy, dec.orphan_policy);
     try testing.expectEqualSlices(u8, &sample_uuid, &dec.backend_uuid);
     try testing.expectEqualStrings(cfg.name, dec.name);
     try testing.expectEqualStrings(cfg.mount_prefix, dec.mount_prefix);
