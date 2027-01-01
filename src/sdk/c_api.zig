@@ -340,7 +340,7 @@ test "sdk: C ABI dgfs_pwrite, dgfs_stat, dgfs_fiemap, dgfs_clone, and dgfs_pread
     defer fs.deinit();
     const mb = try backend.mounted.MountedBackend.open(gpa, root_abs);
     try fs.attachBackend(bes.items[0], mb.backend());
-    _ = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, meta.keyspace.ROOT_INO, "local", 0o755);
+    _ = try fs.ensureMountPrefixDir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, meta.keyspace.ROOT_INO, "local", 0o755);
 
     var dummy_threaded = Io.Threaded.init(gpa, .{});
     defer dummy_threaded.deinit();

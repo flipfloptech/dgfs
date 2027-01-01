@@ -177,11 +177,11 @@ pub const Reconciler = struct {
             if (self.fs.lookup(io, cur_ino, seg)) |st| {
                 cur_ino = st.ino;
             } else |_| {
-                const meta: backend_mod.PosixMeta = if (is_leaf) root_meta else .{ .mode = 0o755, .uid = 0, .gid = 0 };
-                const mk = try self.fs.mkdir(io, .{ .uid = meta.uid, .gid = meta.gid, .pid = 0 }, cur_ino, seg, meta.mode);
+                const meta: backend_mod.PosixMeta = if (is_leaf) root_meta else .{ .mode = 0o555, .uid = 0, .gid = 0 };
+                const mk = try self.fs.ensureMountPrefixDir(io, .{ .uid = meta.uid, .gid = meta.gid, .pid = 0 }, cur_ino, seg, meta.mode);
                 cur_ino = mk.ino;
-                // Preserve exact backing perms & tag prefix directory with backend_id for RBAC visibility!
-                try self.stampDirInodeMeta(io, cur_ino, meta, backend_id, false);
+                // Preserve exact backing perms & tag leaf prefix directory with backend_id for RBAC visibility!
+                try self.stampDirInodeMeta(io, cur_ino, meta, if (is_leaf) backend_id else null, false);
             }
         }
         return cur_ino;
@@ -700,8 +700,8 @@ test "CoW regression: moving CoW original across backends (/local -> /nfs) or sa
     const mb2 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[1].target);
     try fs.attachBackend(bes.items[1], mb2.backend());
 
-    const d_loc = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
-    const d_nfs = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "nfs", 0o755);
+    const d_loc = try fs.ensureMountPrefixDir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
+    const d_nfs = try fs.ensureMountPrefixDir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "nfs", 0o755);
 
     // 1. Create /local/orig.txt and O(1) CoW clone -> /local/clone.txt
     const orig = try fs.create(io, .{ .uid = 0, .gid = 0, .pid = 1 }, d_loc.ino, "orig.txt", 0o644, 0);
@@ -1086,7 +1086,7 @@ test "Reconciler S3 O(1) rename safety: renamed S3 dir/file neither resurrects p
     try fs.attachBackend(bes.items[0], .{ .ptr = &stub, .vtable = &S3FlatStub.vt });
 
     const ctx: posix_fs.CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const obj = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "obj", 0o755);
+    const obj = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "obj", 0o755);
 
     // 1. Rename S3 dir /obj/olddir -> /obj/newdir (S3 key stays "olddir/item").
     const olddir = try fs.mkdir(io, ctx, obj.ino, "olddir", 0o755);

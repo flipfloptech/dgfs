@@ -592,6 +592,32 @@ pub const PosixFs = struct {
         return .{ .backend_id = matched.backend_id, .rel_path = full_path[trimmed.len + 1 ..] };
     }
 
+    /// True when this mount has storage backends attached and `full_path` lies
+    /// outside every mounted backend's `mount_prefix` (e.g., virtual root `/` or
+    /// an unbacked intermediate dir above `/local`, `/nfs`, `/s3`). Ensures user
+    /// writes only land inside backed storage; single-root mounts (`mount_prefix == "/"`)
+    /// and metadata-only unit tests with zero attached backends return `false`.
+    pub fn isVirtualNamespacePath(self: *const PosixFs, full_path: []const u8) bool {
+        if (self.backends.items.len == 0) return false;
+        return self.routePath(full_path) == null;
+    }
+
+    fn isVirtualNamespaceIno(self: *PosixFs, io: Io, ino: u64, rec: keyspace.InodeRecord) bool {
+        if (self.backends.items.len == 0) return false;
+        if ((rec.mode & linux.S.IFMT) != linux.S.IFDIR) return false;
+        if (rec.backend_id != 0) return false;
+        if (ino == keyspace.ROOT_INO) return self.routePath("/") == null;
+        const dpath = self.getDirPath(io, ino) catch return false;
+        defer self.gpa.free(dpath);
+        return self.routePath(dpath) == null;
+    }
+
+    fn normalizeVirtualDirMode(self: *PosixFs, io: Io, ino: u64, rec: *keyspace.InodeRecord) void {
+        if (self.isVirtualNamespaceIno(io, ino, rec.*)) {
+            rec.mode &= ~@as(u32, 0o222);
+        }
+    }
+
     fn nowNs() i64 {
         return clock.realtimeCoarseNs();
     }
@@ -1476,7 +1502,10 @@ pub const PosixFs = struct {
                     consistent = false;
                 }
             }
-            if (consistent or retry >= 8) return .{ .ino = ino, .rec = rec };
+            if (consistent or retry >= 8) {
+                self.normalizeVirtualDirMode(io, ino, &rec);
+                return .{ .ino = ino, .rec = rec };
+            }
         }
     }
 
@@ -2001,12 +2030,22 @@ pub const PosixFs = struct {
         if (std.mem.eql(u8, name, "..")) {
             var tx = try self.store.begin(io, .{});
             defer tx.deinit();
-            if (parent_ino == keyspace.ROOT_INO) return .{ .ino = keyspace.ROOT_INO, .rec = try self.loadInode(&tx, keyspace.ROOT_INO) };
-            const pbytes = self.getXattrInTx(&tx, self.gpa, parent_ino, XATTR_PARENT) catch return .{ .ino = keyspace.ROOT_INO, .rec = try self.loadInode(&tx, keyspace.ROOT_INO) };
+            if (parent_ino == keyspace.ROOT_INO) {
+                var rrec = try self.loadInode(&tx, keyspace.ROOT_INO);
+                self.normalizeVirtualDirMode(io, keyspace.ROOT_INO, &rrec);
+                return .{ .ino = keyspace.ROOT_INO, .rec = rrec };
+            }
+            const pbytes = self.getXattrInTx(&tx, self.gpa, parent_ino, XATTR_PARENT) catch {
+                var rrec = try self.loadInode(&tx, keyspace.ROOT_INO);
+                self.normalizeVirtualDirMode(io, keyspace.ROOT_INO, &rrec);
+                return .{ .ino = keyspace.ROOT_INO, .rec = rrec };
+            };
             defer self.gpa.free(pbytes);
             if (pbytes.len != 8) return error.Corrupt;
             const p_ino = std.mem.readInt(u64, pbytes[0..8], .little);
-            return .{ .ino = p_ino, .rec = try self.loadInode(&tx, p_ino) };
+            var prec = try self.loadInode(&tx, p_ino);
+            self.normalizeVirtualDirMode(io, p_ino, &prec);
+            return .{ .ino = p_ino, .rec = prec };
         }
 
         var tx = try self.store.begin(io, .{});
@@ -2031,6 +2070,7 @@ pub const PosixFs = struct {
             const full = try self.joinPath(ppath, name);
             defer self.gpa.free(full);
             try self.recordDirPath(io, dent.child_ino, full);
+            self.normalizeVirtualDirMode(io, dent.child_ino, &child);
         }
         return .{ .ino = dent.child_ino, .rec = child };
     }
@@ -2064,6 +2104,7 @@ pub const PosixFs = struct {
         defer self.gpa.free(ppath);
         const full_path = try self.joinPath(ppath, name);
         defer self.gpa.free(full_path);
+        if (self.isVirtualNamespacePath(full_path)) return error.ReadOnlyFileSystem;
 
         const route = self.routePath(full_path);
         const be_id: u32 = if (route) |r| r.backend_id else 0;
@@ -2284,10 +2325,20 @@ pub const PosixFs = struct {
     }
 
     pub fn mkdir(self: *PosixFs, io: Io, ctx: CallerCtx, parent_ino: u64, name: []const u8, mode: u32) errors.Error!StatResult {
-        return self.mkdirWithUmask(io, ctx, parent_ino, name, mode, 0);
+        return self.mkdirInner(io, ctx, parent_ino, name, mode, 0, false);
     }
 
     pub fn mkdirWithUmask(self: *PosixFs, io: Io, ctx: CallerCtx, parent_ino: u64, name: []const u8, mode: u32, umask: u32) errors.Error!StatResult {
+        return self.mkdirInner(io, ctx, parent_ino, name, mode, umask, false);
+    }
+
+    /// Internal control-plane/reconciler directory provisioning for verified backend
+    /// mount prefixes (e.g., `/local`, `/nfs`, `/s3`) beneath the read-only virtual root.
+    pub fn ensureMountPrefixDir(self: *PosixFs, io: Io, ctx: CallerCtx, parent_ino: u64, name: []const u8, mode: u32) errors.Error!StatResult {
+        return self.mkdirInner(io, ctx, parent_ino, name, mode, 0, true);
+    }
+
+    fn mkdirInner(self: *PosixFs, io: Io, ctx: CallerCtx, parent_ino: u64, name: []const u8, mode: u32, umask: u32, allow_virtual_mount_prefix: bool) errors.Error!StatResult {
         if (name.len == 0 or name.len > keyspace.MAX_NAME_LEN) return error.NameTooLong;
         self.lockTreeShared(io);
         defer self.unlockTreeShared(io);
@@ -2297,6 +2348,7 @@ pub const PosixFs = struct {
         defer self.gpa.free(ppath);
         const full_path = try self.joinPath(ppath, name);
         defer self.gpa.free(full_path);
+        if (!allow_virtual_mount_prefix and self.isVirtualNamespacePath(ppath)) return error.ReadOnlyFileSystem;
 
         const route = self.routePath(full_path);
         const be_id: u32 = if (route) |r| r.backend_id else 0;
@@ -2402,6 +2454,11 @@ pub const PosixFs = struct {
         defer self.unlockTreeShared(io);
         const dmu = self.lockDirStripe(io, parent_ino);
         defer dmu.unlock(io);
+        const ppath = try self.getDirPath(io, parent_ino);
+        defer self.gpa.free(ppath);
+        const full_path = try self.joinPath(ppath, name);
+        defer self.gpa.free(full_path);
+        if (self.isVirtualNamespacePath(full_path)) return error.ReadOnlyFileSystem;
 
         const now = nowNs();
         var tx = try self.store.begin(io, .{});
@@ -2454,6 +2511,11 @@ pub const PosixFs = struct {
         try self.checkMountPerm(rbac.PERM_MOUNT_RW, null, null);
         self.lockTreeShared(io);
         defer self.unlockTreeShared(io);
+        const ppath = try self.getDirPath(io, newparent_ino);
+        defer self.gpa.free(ppath);
+        const full_path = try self.joinPath(ppath, newname);
+        defer self.gpa.free(full_path);
+        if (self.isVirtualNamespacePath(full_path)) return error.ReadOnlyFileSystem;
 
         const now = nowNs();
         const cross_slot = keyspace.slotOf(ino) != keyspace.slotOf(newparent_ino);
@@ -2520,6 +2582,9 @@ pub const PosixFs = struct {
         defer self.unlockTreeShared(io);
         const dmu = self.lockDirStripe(io, parent_ino);
         defer dmu.unlock(io);
+        const ppath = try self.getDirPath(io, parent_ino);
+        defer self.gpa.free(ppath);
+        if (self.isVirtualNamespacePath(ppath)) return error.ReadOnlyFileSystem;
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{});
@@ -2641,6 +2706,9 @@ pub const PosixFs = struct {
         defer self.unlockTreeShared(io);
         const dmu = self.lockDirStripe(io, parent_ino);
         defer dmu.unlock(io);
+        const ppath_chk = try self.getDirPath(io, parent_ino);
+        defer self.gpa.free(ppath_chk);
+        if (self.isVirtualNamespacePath(ppath_chk)) return error.ReadOnlyFileSystem;
         const now = nowNs();
 
         var tx = try self.store.begin(io, .{});
@@ -2749,6 +2817,17 @@ pub const PosixFs = struct {
         defer self.dir_locks[lo_s].unlock(io);
         if (hi_s != lo_s) self.dir_locks[hi_s].lockUncancelable(io);
         defer if (hi_s != lo_s) self.dir_locks[hi_s].unlock(io);
+
+        {
+            const op_chk = try self.getDirPath(io, oldparent);
+            defer self.gpa.free(op_chk);
+            if (self.isVirtualNamespacePath(op_chk)) return error.ReadOnlyFileSystem;
+            if (newparent != oldparent) {
+                const np_chk = try self.getDirPath(io, newparent);
+                defer self.gpa.free(np_chk);
+                if (self.isVirtualNamespacePath(np_chk)) return error.ReadOnlyFileSystem;
+            }
+        }
 
         const now = nowNs();
         var tx = try self.store.begin(io, .{ .pessimistic = true });
@@ -3553,6 +3632,7 @@ pub const PosixFs = struct {
         var tx = try self.store.begin(io, .{ .pessimistic = true });
         defer tx.deinit();
         var rec = try self.loadInode(&tx, ino);
+        if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
         if ((rec.flags & keyspace.INODE_FLAG_IMMUTABLE) != 0) return error.PermissionDenied;
         if ((rec.flags & keyspace.INODE_FLAG_APPEND) != 0) {
             // Linux `fs/attr.c`: append-only inodes allow ONLY `utime(path, NULL)` (current time);
@@ -4556,6 +4636,7 @@ pub const PosixFs = struct {
         var tx = try self.store.begin(io, .{});
         defer tx.deinit();
         var rec = try self.loadInode(&tx, ino);
+        if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
         if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
 
         var mode_changed = false;
@@ -4670,6 +4751,7 @@ pub const PosixFs = struct {
         var tx = try self.store.begin(io, .{});
         defer tx.deinit();
         var rec = try self.loadInode(&tx, ino);
+        if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
         if ((rec.flags & (keyspace.INODE_FLAG_IMMUTABLE | keyspace.INODE_FLAG_APPEND)) != 0) return error.PermissionDenied;
         try self.removeXattrInTx(&tx, ino, name);
         rec.ctime_ns = nowNs();
@@ -4683,6 +4765,7 @@ pub const PosixFs = struct {
         var tx = try self.store.begin(io, .{});
         defer tx.deinit();
         var rec = try self.loadInode(&tx, ino);
+        if (self.isVirtualNamespaceIno(io, ino, rec)) return error.ReadOnlyFileSystem;
         rec.flags = flags;
         if (projid) |pid| rec.projid = pid;
         rec.ctime_ns = nowNs();
@@ -4883,6 +4966,7 @@ pub const PosixFs = struct {
             defer self.gpa.free(ppath);
             const full_dst = try self.joinPath(ppath, dst_name);
             defer self.gpa.free(full_dst);
+            if (self.isVirtualNamespacePath(full_dst)) return error.ReadOnlyFileSystem;
             const route = self.routePath(full_dst);
             const dst_be_id: u32 = if (route) |r| r.backend_id else 0;
             try self.checkMountPerm(rbac.PERM_MOUNT_RW, full_dst, if (dst_be_id > 0) dst_be_id else null);
@@ -5151,8 +5235,8 @@ test "PosixFs: federated Local + Mounted-NFS native data-in-place, open-unlinked
 
     // 1. Create /local and /nfs directories + native files inside each!
     const ctx: CallerCtx = .{ .uid = 1000, .gid = 1000, .pid = 42 };
-    const d_local = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
-    const d_nfs = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "nfs", 0o755);
+    const d_local = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const d_nfs = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "nfs", 0o755);
 
     const f1 = try fs.create(io, ctx, d_local.ino, "notes.txt", 0o104755, 0); // SUID bit set!
     try fs.open(io, f1.ino, true);
@@ -5262,7 +5346,7 @@ test "PosixFs: instant O(1) CoW clone, safe unlink of original, and CoW-break is
     try fs.attachBackend(bes.items[0], mb.backend());
 
     const ctx: CallerCtx = .{ .uid = 1000, .gid = 1000, .pid = 1 };
-    const d = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const d = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
     const orig = try fs.create(io, ctx, d.ino, "ckpt.bin", 0o644, 0);
     _ = try fs.write(io, orig.ino, 0, "hello-cow-world!", false);
 
@@ -5439,7 +5523,7 @@ test "PosixFs creat05 regression: cached native_fd count stays bounded under man
     try fs.attachBackend(bes.items[0], mb.backend());
 
     const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const dir = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const dir = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
 
     var inos: [16]u64 = undefined;
     for (0..16) |i| {
@@ -5619,7 +5703,7 @@ test "PosixFs dup06/S3 regression: filenames with control chars (newline) or non
     try fs.attachBackend(bes.items[0], .{ .ptr = &stub, .vtable = &StrictS3Stub.vt });
 
     const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const s3_dir = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "s3", 0o755);
+    const s3_dir = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "s3", 0o755);
 
     // 1. LTP dup06 / dup203 filename containing trailing literal newline `\n`!
     const f_nl = try fs.create(io, ctx, s3_dir.ino, "dup06.3765228\n", 0o100666, 0);
@@ -5675,7 +5759,7 @@ test "PosixFs generic/003 regression: relatime, strictatime, noatime, nodiratime
     try fs.attachBackend(bes.items[0], mb.backend());
 
     const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const dir = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const dir = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
     const f1 = try fs.create(io, ctx, dir.ino, "file1", 0o100644, 0);
     _ = try fs.write(io, f1.ino, 0, "aaa\n", false);
 
@@ -5770,7 +5854,7 @@ test "PosixFs generic/013 regression: concurrent dir-rename subtree bindings, de
     try fs.attachBackend(bes.items[0], mb.backend());
 
     const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const root_local = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const root_local = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
 
     // 1. Deep directory (> 32 levels!) renamed: all deep files MUST remain bound & readable!
     const deep_top = try fs.mkdir(io, ctx, root_local.ino, "deep_src", 0o755);
@@ -5990,7 +6074,7 @@ test "PosixFs generic/213 regression: fallocate invokes real native preallocatio
     try fs.attachBackend(bes.items[0], mb.backend());
 
     const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
-    const dir = try fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
+    const dir = try fs.ensureMountPrefixDir(io, ctx, keyspace.ROOT_INO, "local", 0o755);
     const f = try fs.create(io, ctx, dir.ino, "ouch", 0o100644, 0);
 
     // 1. Unsupported FALLOC_FL_COLLAPSE_RANGE (0x08) MUST fail EOPNOTSUPP!
@@ -6314,4 +6398,119 @@ test "PosixFs generic/213 S3+WAL regression: fallocate exceeding reported statfs
     const sfs = fs.statfs(io, f.ino);
     const toobig: u64 = sfs.bavail * 4096 * 2;
     try testing.expectError(error.NoSpaceLeft, fs.fallocate(io, f.ino, 0, 0, toobig));
+}
+
+test "PosixFs federated namespace root is strictly read-only (EROFS) while sub-mount backends remain writable" {
+    const reconcile_mod = @import("../data/reconcile.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const now: i64 = 1_700_000_000_000_000_000;
+
+    var tmp_local = testing.tmpDir(.{});
+    defer tmp_local.cleanup();
+    var tmp_nfs = testing.tmpDir(.{});
+    defer tmp_nfs.cleanup();
+    const local_root = try tmp_local.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(local_root);
+    const nfs_root = try tmp_nfs.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(nfs_root);
+
+    var kv = mem_kv.MemKvStore.init(gpa);
+    defer kv.deinit();
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0xA7));
+    const cp = control.ControlPlane.init(gpa, kv.metaStore(), 1, kp.public_key.toBytes());
+    try cp.initCluster(io, kp, &.{}, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "local",
+        .mount_prefix = "/local",
+        .target = local_root,
+    }, now);
+    try cp.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 2,
+        .kind = .mounted,
+        .name = "nfs",
+        .mount_prefix = "/nfs",
+        .target = nfs_root,
+    }, now);
+
+    const pol = try cp.loadVerifiedPolicy(io, 1, now);
+    var bes = try cp.loadVerifiedBackends(io, &pol, now);
+    defer bes.deinit(gpa);
+
+    var fs = try PosixFs.init(gpa, kv.metaStore(), 1, 0xA701, rbac.ROOT_ADMIN_ID, pol);
+    defer fs.deinit();
+    const mb1 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
+    try fs.attachBackend(bes.items[0], mb1.backend());
+    const mb2 = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[1].target);
+    try fs.attachBackend(bes.items[1], mb2.backend());
+
+    // Internal reconciler provisions verified backend mount prefixes cleanly.
+    try reconcile_mod.Reconciler.init(gpa, fs).ensureMountPrefixes(io);
+    const d_local = try fs.lookup(io, keyspace.ROOT_INO, "local");
+    const d_nfs = try fs.lookup(io, keyspace.ROOT_INO, "nfs");
+
+    // 1. Virtual namespace root `/` reports dr-xr-xr-x (0555 — zero write bits!).
+    const root_st = try fs.getattr(io, keyspace.ROOT_INO);
+    try testing.expectEqual(@as(u32, 0o555), root_st.rec.mode & 0o7777);
+
+    const ctx: CallerCtx = .{ .uid = 0, .gid = 0, .pid = 1 };
+
+    // 2. Writing inside sub-mount backends works normally!
+    const a = try fs.create(io, ctx, d_local.ino, "a.txt", 0o100644, 0);
+    _ = try fs.write(io, a.ino, 0, "backed-data", false);
+    _ = try fs.mkdir(io, ctx, d_local.ino, "sub", 0o755);
+    // Changing permissions on a backed mount root (e.g. /nfs) is allowed!
+    _ = try fs.setattr(io, d_nfs.ino, .{ .valid = FATTR_MODE, .mode = 0o755 });
+
+    // 3. EVERY user mutation on virtual namespace root `/` MUST fail EROFS (even for root)!
+    try testing.expectError(error.ReadOnlyFileSystem, fs.create(io, ctx, keyspace.ROOT_INO, "orphan.txt", 0o100644, 0));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.createAndOpen(io, ctx, keyspace.ROOT_INO, "open.txt", 0o100644, 0));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.mkdir(io, ctx, keyspace.ROOT_INO, "randomdir", 0o755));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.mkdir(io, ctx, keyspace.ROOT_INO, "local", 0o755));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.symlink(io, ctx, keyspace.ROOT_INO, "lnk", "/local/a.txt"));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.link(io, a.ino, keyspace.ROOT_INO, "hl"));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.cloneFile(io, ctx, a.ino, keyspace.ROOT_INO, "cloned"));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.rename(io, d_local.ino, "a.txt", keyspace.ROOT_INO, "a.txt", 0));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.rename(io, keyspace.ROOT_INO, "local", keyspace.ROOT_INO, "local2", 0));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.rmdir(io, keyspace.ROOT_INO, "local"));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.unlink(io, keyspace.ROOT_INO, "local"));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.setattr(io, keyspace.ROOT_INO, .{ .valid = FATTR_MODE, .mode = 0o777 }));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.setxattr(io, keyspace.ROOT_INO, "user.test", "1", 0));
+    try testing.expectError(error.ReadOnlyFileSystem, fs.setInodeFlags(io, keyspace.ROOT_INO, keyspace.INODE_FLAG_IMMUTABLE, null));
+
+    // 4. Cross-backend move between mounted backends (/local -> /nfs) STILL succeeds!
+    try fs.rename(io, d_local.ino, "a.txt", d_nfs.ino, "a.txt", 0);
+    const moved = try fs.lookup(io, d_nfs.ino, "a.txt");
+    try testing.expectEqual(a.ino, moved.ino);
+
+    // 5. Single-root-backend mount (`mount_prefix == "/"`) STILL allows writes directly at `/`!
+    var tmp_root = testing.tmpDir(.{});
+    defer tmp_root.cleanup();
+    const single_root = try tmp_root.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(single_root);
+
+    var kv2 = mem_kv.MemKvStore.init(gpa);
+    defer kv2.deinit();
+    const cp2 = control.ControlPlane.init(gpa, kv2.metaStore(), 2, kp.public_key.toBytes());
+    try cp2.initCluster(io, kp, &.{}, now);
+    try cp2.addBackend(io, kp, rbac.ROOT_ADMIN_ID, .{
+        .backend_id = 1,
+        .kind = .mounted,
+        .name = "root-single",
+        .mount_prefix = "/",
+        .target = single_root,
+    }, now);
+    const pol2 = try cp2.loadVerifiedPolicy(io, 1, now);
+    var bes2 = try cp2.loadVerifiedBackends(io, &pol2, now);
+    defer bes2.deinit(gpa);
+    var fs2 = try PosixFs.init(gpa, kv2.metaStore(), 2, 0xA702, rbac.ROOT_ADMIN_ID, pol2);
+    defer fs2.deinit();
+    const mb3 = try backend_mod.mounted.MountedBackend.open(gpa, bes2.items[0].target);
+    try fs2.attachBackend(bes2.items[0], mb3.backend());
+
+    try testing.expectEqual(@as(u32, 0o755), (try fs2.getattr(io, keyspace.ROOT_INO)).rec.mode & 0o7777);
+    _ = try fs2.create(io, ctx, keyspace.ROOT_INO, "ok.txt", 0o100644, 0);
+    _ = try fs2.mkdir(io, ctx, keyspace.ROOT_INO, "okdir", 0o755);
 }

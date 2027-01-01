@@ -260,7 +260,7 @@ test "ExternalWatcher: real Linux inotify detects native external write and inge
     defer fs.deinit();
     const mb = try backend_mod.mounted.MountedBackend.open(gpa, root_abs);
     try fs.attachBackend(bes.items[0], mb.backend());
-    const d = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
+    const d = try fs.ensureMountPrefixDir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
 
     var watcher = ExternalWatcher.init(gpa, io, fs, null);
     try watcher.start();

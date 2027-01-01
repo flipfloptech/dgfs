@@ -367,7 +367,7 @@ pub fn sendJsonError(tx: *Transport, io: Io, gpa: Allocator, status_line: []cons
 pub fn statusForError(err: errors.Error) []const u8 {
     return switch (err) {
         error.FileNotFound, error.NoAttribute => "404 Not Found",
-        error.PermissionDenied => "403 Forbidden",
+        error.PermissionDenied, error.ReadOnlyFileSystem => "403 Forbidden",
         error.AuthRequired => "401 Unauthorized",
         error.PathAlreadyExists => "409 Conflict",
         error.InvalidArgument, error.NameTooLong, error.IsDir, error.NotDir, error.DirectoryNotEmpty => "400 Bad Request",

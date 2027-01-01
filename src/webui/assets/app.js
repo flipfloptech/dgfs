@@ -514,14 +514,28 @@
     try {
       const data = await api(`/api/v1/fs/list?path=${encodeURIComponent(path)}&limit=500`);
       state.panes[idx].path = data.path;
+      state.panes[idx].readOnly = !!data.read_only;
       state.panes[idx].entries = (data.entries || []).sort((a, b) => {
         if (a.type === "dir" && b.type !== "dir") return -1;
         if (a.type !== "dir" && b.type === "dir") return 1;
         return a.name.localeCompare(b.name);
       });
       renderPane(idx);
+      updateToolbarState();
     } catch (err) {
       toast(`Failed to list ${path}: ${err.message}`, "err");
+    }
+  }
+
+  function updateToolbarState() {
+    const active = state.panes[state.activePane];
+    const ro = !!(active && active.readOnly);
+    const tip = ro ? "Namespace root is read-only — select a mounted storage backend to write" : "";
+    for (const id of ["btn-fm-upload", "btn-fm-newfile", "btn-fm-mkdir"]) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.disabled = ro;
+      btn.title = tip;
     }
   }
 
@@ -530,10 +544,11 @@
     const bc = $(`bc-${idx}`);
     const parts = pane.path === "/" ? [] : pane.path.slice(1).split("/");
     let acc = "";
+    const roBadge = pane.readOnly ? `<span class="badge badge-muted" style="margin-left:8px" title="Virtual namespace root — write inside a mounted storage backend">Read-only</span>` : "";
     bc.innerHTML = `<button class="bc-seg" data-p="/">/</button>` + parts.map((seg) => {
       acc += "/" + seg;
       return `<span class="bc-sep">/</span><button class="bc-seg" data-p="${escHtml(acc)}">${escHtml(seg)}</button>`;
-    }).join("");
+    }).join("") + roBadge;
     bc.querySelectorAll(".bc-seg").forEach((b) => {
       b.onclick = () => { state.activePane = idx; updatePaneFocus(); loadPane(idx, b.dataset.p); };
     });
@@ -553,7 +568,10 @@
     const list = pane.entries.filter((e) => !filter || e.name.toLowerCase().includes(filter));
     const tbody = $(`tbody-${idx}`);
     if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Empty directory — drop files here to upload or create a new file.</td></tr>`;
+      const emptyMsg = pane.readOnly
+        ? "Read-only namespace root — no storage backends visible in this directory."
+        : "Empty directory — drop files here to upload or create a new file.";
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">${emptyMsg}</td></tr>`;
       return;
     }
 
@@ -568,8 +586,12 @@
       const symSuffix = e.symlink_target ? ` <span class="muted mono small">→ ${escHtml(e.symlink_target)}</span>` : "";
       const matBtn = (e.sync_state === "wal_staged" || e.sync_state === "rename_pending")
         ? `<button class="btn btn-subtle small" data-act="mat" data-path="${escHtml(full)}" title="Materialize now">Sync</button>` : "";
+      const writeActions = pane.readOnly
+        ? ""
+        : `<button class="btn btn-subtle small" data-act="rename" data-path="${escHtml(full)}">Rename</button>
+              <button class="btn btn-danger small" data-act="delete" data-path="${escHtml(full)}">Del</button>`;
       return `
-        <tr class="file-row" draggable="true" data-path="${escHtml(full)}" data-name="${escHtml(e.name)}" data-type="${e.type}">
+        <tr class="file-row" draggable="${pane.readOnly ? "false" : "true"}" data-path="${escHtml(full)}" data-name="${escHtml(e.name)}" data-type="${e.type}">
           <td><div class="file-name-cell">${icon}<span>${escHtml(e.name)}</span>${symSuffix}</div></td>
           <td>${backendBadge(e.backend_kind, e.backend_name)}</td>
           <td>${syncBadge(e.sync_state)}</td>
@@ -580,8 +602,7 @@
             <div class="row-actions">
               ${matBtn}
               <button class="btn btn-subtle small" data-act="inspect" data-path="${escHtml(full)}">Inspect</button>
-              <button class="btn btn-subtle small" data-act="rename" data-path="${escHtml(full)}">Rename</button>
-              <button class="btn btn-danger small" data-act="delete" data-path="${escHtml(full)}">Del</button>
+              ${writeActions}
             </div>
           </td>
         </tr>
@@ -640,6 +661,7 @@
   function updatePaneFocus() {
     $("pane-0").classList.toggle("focused", state.activePane === 0);
     $("pane-1").classList.toggle("focused", state.activePane === 1);
+    updateToolbarState();
   }
 
   function refreshAllPanes() {
@@ -655,6 +677,10 @@
     dz.addEventListener("drop", async (e) => {
       e.preventDefault();
       dz.classList.remove("drag-over");
+      if (state.panes[idx].readOnly) {
+        toast("Namespace root / is read-only — drop files inside a storage backend (/local, /nfs, /s3)", "err");
+        return;
+      }
       const srcPath = e.dataTransfer.getData("application/x-dgfs-path");
       const srcName = e.dataTransfer.getData("application/x-dgfs-name");
       if (srcPath && srcName) {

@@ -1021,12 +1021,13 @@ pub const WebServer = struct {
         };
         defer rd.deinit(self.gpa);
 
+        const dir_ro = self.cfg.read_only or self.fs.isVirtualNamespacePath(cpath);
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
         const w = &out.writer;
         w.writeAll("{\"path\":") catch return;
         http.writeJsonString(w, cpath) catch return;
-        w.writeAll(",\"entries\":[") catch return;
+        w.print(",\"read_only\":{},\"entries\":[", .{dir_ro}) catch return;
 
         var emitted: usize = 0;
         var next_cursor: u64 = 0;
@@ -1899,7 +1900,7 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     try fs.attachBackend(bes.items[0], mb.backend());
 
     // Pre-create /local owned by root (0777) and a 0600 secret owned by uid=1000!
-    const d_loc = try fs.mkdir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o777);
+    const d_loc = try fs.ensureMountPrefixDir(io, .{ .uid = 0, .gid = 0, .pid = 1 }, keyspace.ROOT_INO, "local", 0o777);
     const secret = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d_loc.ino, "root-secret.txt", 0o100600, 0);
     _ = try fs.write(io, secret.ino, 0, "top-secret-owner-1000", false);
 
@@ -1990,6 +1991,32 @@ test "WebServer: fail-closed non-loopback check, auth/CSRF, strict POSIX uid iso
     try testing.expect(std.mem.indexOf(u8, st_resp, "200 OK") != null);
     try testing.expect(std.mem.indexOf(u8, st_resp, "\"local-nvme\"") != null);
     try testing.expect(std.mem.indexOf(u8, st_resp, "\"cow\":{\"clones\":") != null);
+
+    // 8b. Federated virtual root `/` reports read_only=true and refuses mkdir/upload even as admin!
+    const ls_root_req = try std.fmt.allocPrint(gpa, "GET /api/v1/fs/list?path=%2F HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{auth.primaryBootstrapToken()});
+    defer gpa.free(ls_root_req);
+    const ls_root = try httpCall(gpa, io, srv.listen_addr_str, ls_root_req);
+    defer gpa.free(ls_root);
+    try testing.expect(std.mem.indexOf(u8, ls_root, "\"read_only\":true") != null);
+
+    const ls_loc_req = try std.fmt.allocPrint(gpa, "GET /api/v1/fs/list?path=%2Flocal HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{auth.primaryBootstrapToken()});
+    defer gpa.free(ls_loc_req);
+    const ls_loc = try httpCall(gpa, io, srv.listen_addr_str, ls_loc_req);
+    defer gpa.free(ls_loc);
+    try testing.expect(std.mem.indexOf(u8, ls_loc, "\"read_only\":false") != null);
+
+    const bad_mk_body = "{\"path\":\"/unbacked-dir\"}";
+    const bad_mk_req = try std.fmt.allocPrint(gpa, "POST /api/v1/fs/mkdir HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ auth.primaryBootstrapToken(), bad_mk_body.len, bad_mk_body });
+    defer gpa.free(bad_mk_req);
+    const bad_mk = try httpCall(gpa, io, srv.listen_addr_str, bad_mk_req);
+    defer gpa.free(bad_mk);
+    try testing.expect(std.mem.indexOf(u8, bad_mk, "403 Forbidden") != null);
+
+    const bad_up_req = try std.fmt.allocPrint(gpa, "PUT /api/v1/fs/upload?path=%2Funbacked.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: 4\r\n\r\ntest", .{auth.primaryBootstrapToken()});
+    defer gpa.free(bad_up_req);
+    const bad_up = try httpCall(gpa, io, srv.listen_addr_str, bad_up_req);
+    defer gpa.free(bad_up);
+    try testing.expect(std.mem.indexOf(u8, bad_up, "403 Forbidden") != null);
 
     // 9. Native Pure-Zig TLS 1.3 HTTPS server test (`tls_mode = .auto`) via real Zig std.crypto.tls.Client!
     const https_srv = try WebServer.start(gpa, io, fs, auth, null, .{

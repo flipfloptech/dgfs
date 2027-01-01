@@ -308,7 +308,7 @@ test "Fsck: verifies clean namespace, catches quota C18 drift + missing native f
     const mb = try backend_mod.mounted.MountedBackend.open(gpa, bes.items[0].target);
     try fs.attachBackend(bes.items[0], mb.backend());
 
-    const d = try fs.mkdir(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
+    const d = try fs.ensureMountPrefixDir(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, keyspace.ROOT_INO, "local", 0o755);
     const f = try fs.create(io, .{ .uid = 1000, .gid = 1000, .pid = 1 }, d.ino, "ok.txt", 0o100644, 0);
     _ = try fs.write(io, f.ino, 0, "hello-fsck", false);
 
