@@ -26,7 +26,7 @@ Go from zero to a live, multi-backend, peer-coherent **dgfs** mount with **Local
 ## Step 1: Build & Verify `dgfs`
 
 ```bash
-# Run the full verification gate (zig fmt + 514 unit/model/fuzz/rail tests)
+# Run the full verification gate (zig fmt + 515 unit/model/fuzz/rail tests)
 zig build gate -Drelease-gate=true --summary all
 
 # Build the production ReleaseSafe binary -> zig-out/bin/dgfs
@@ -215,7 +215,7 @@ ls -la /mnt/dgfs
 ls -la /mnt/dgfs
 ```
 
-> **Zero-Flag Magic (`<mount>/.config`):** Every mount exposes non-secret cluster connection settings read-only at `/mnt/dgfs/.config`. Whenever you run `dgfs meta`, `dgfs search`, `dgfs clone`, `dgfs status`, or `dgfs fsck` inside `/mnt/dgfs`, you don't need to pass `--pd`, `--ns`, `--cluster-pubkey`, or `--principal-id`.
+> **Zero-Flag Magic (`<mount>/.config`):** Every mount exposes non-secret cluster connection settings read-only at `/mnt/dgfs/.config`. Whenever you run `dgfs meta`, `dgfs search`, `dgfs clone`, `dgfs status`, `dgfs backend list/scan`, or `dgfs fsck` inside `/mnt/dgfs`, you don't need to pass `--pd`, `--ns`, `--cluster-pubkey`, or `--principal-id`.
 
 ---
 
@@ -310,13 +310,49 @@ sudo dgfs quota set \
 dgfs quota list --pd "$PD" --ns "$NS"
 ```
 
-### 6. Cluster Health, Online `fsck` & Benchmarking
+### 6. Managing Orphaned Backing Files (`prune` | `tombstone` | `keep`)
+
+When files or directories are deleted directly on a backing filesystem outside `dgfs`:
+
+- **Local disk backends** detect nested deletes automatically via recursive Linux `inotify` (`gfs-watch`).
+- **Remote backends (NFS, SMB, S3)** reconcile on demand via `dgfs backend scan`, via Web UI **Reconcile**, or periodically when mounted with `GFS_WATCH_INTERVAL_MS=<ms>` (e.g., `GFS_WATCH_INTERVAL_MS=30000`).
+
+Each backend enforces its own signed `--orphan-policy`:
+
+| Policy | Effect on External Delete | Recovery / Cleanup |
+|---|---|---|
+| `prune` *(default)* | Atomically unlinks vanished clean files & empty vanished dirs (including search indices) | Automatic on `inotify` / `dgfs backend scan` |
+| `tombstone` | Keeps inode & all `key:value` metadata, tags `_orphaned:true`, returns `ESTALE` on `open`/`read`/`write` | Auto-heals if backing file returns; or reap with `rm` / `dgfs fsck --prune-orphans` |
+| `keep` | Never mutates TiKV; logs warning & increments `external_orphaned` | Explicitly reap confirmed-missing files via `dgfs fsck --prune-orphans` |
 
 ```bash
 cd /mnt/dgfs
 
-# Cluster overview (principals, backends, UUIDs, quotas)
+# Switch backend #2 (/nfs) to tombstone mode so metadata survives accidental backing deletions
+sudo dgfs backend policy --admin-key /etc/dgfs/admin.key --id 2 --orphan-policy tombstone
+
+# Scan backend #2 (zero cluster flags inside /mnt/dgfs!)
+dgfs backend scan --backend 2
+
+# Find every orphaned tombstone along with its preserved metadata
+dgfs search '_orphaned:true' --show-meta
+dgfs search 'project:apollo AND _orphaned:true' --show-meta
+
+# If the backing file is restored on NFS/S3, a rescan auto-heals it and clears _orphaned:
+dgfs backend scan --backend 2
+
+# Or explicitly purge confirmed-missing orphans and tombstones via fsck:
+dgfs fsck --prune-orphans
+```
+
+### 7. Cluster Health, Online `fsck` & Benchmarking
+
+```bash
+cd /mnt/dgfs
+
+# Cluster overview (principals, backends, UUIDs, orphan policies, quotas)
 dgfs status
+dgfs backend list
 
 # Online non-disruptive integrity check (inodes, dentries, nlinks, bindings, queues, quotas, meta_idx)
 dgfs fsck
@@ -324,9 +360,6 @@ dgfs fsck
 dgfs fsck --repair
 # Explicitly reap confirmed-missing orphaned backing files & tombstones:
 dgfs fsck --prune-orphans
-
-# Find tombstoned orphaned files whose backing objects disappeared (preserving all key:value metadata!):
-dgfs search '_orphaned:true' --show-meta
 
 # Quick metadata + sequential throughput sanity benchmark
 dgfs bench /mnt/dgfs/local --files 200 --size-mb 32
@@ -343,8 +376,13 @@ When mounted with `-o webui,...`:
 3. Browse, upload, download (with HTTP `Range`), clone, inspect xattrs/bindings, monitor live telemetry/peer mesh, or query metadata over HTTPS:
 
 ```bash
+# Boolean metadata search over HTTPS (strict POSIX uid/gid/groups traverse isolation)
 curl -sk -H "Authorization: Bearer <your-token>" \
   "https://10.60.0.13:9443/api/v1/meta/search?q=project%3Aapollo%20AND%20!archived%3Atrue"
+
+# Admin-only online fsck (with optional ?repair=1&prune_orphans=1)
+curl -sk -X POST -H "Authorization: Bearer <admin-token>" \
+  "https://10.60.0.13:9443/api/v1/fsck?prune_orphans=1"
 ```
 
 > Every File Manager and `/api/v1/meta/search` request enforces the authenticated session's exact POSIX `(uid, gid, groups)` permissions — restricted directories are never leaked.
@@ -402,4 +440,5 @@ int main(void) {
 | `AuthRequired` starting Web UI on non-loopback IP | Plain HTTP off-loopback is refused fail-closed. Add `webui_tls=auto` (or `webui_tls=pem,webui_tls_cert=...,webui_tls_key=...`). |
 | `ReadOnlyFileSystem` creating a file in `/mnt/dgfs` | The virtual namespace root `/` is intentionally `0555` (`EROFS`). Write inside a mounted backend directory (e.g. `/mnt/dgfs/local`, `/mnt/dgfs/nfs`, `/mnt/dgfs/s3`). |
 | `InvalidArgument` on `dgfs meta` / `dgfs search` | Run inside a mounted `dgfs` directory (so `<mount>/.config` is auto-discovered), or pass `--pd <ip:port> --cluster-pubkey <hex>`. |
+| `Stale file handle` (`ESTALE`) reading a file | The file was flagged as an orphaned tombstone under `--orphan-policy tombstone` because its native backing file was deleted externally. Inspect its metadata with `dgfs meta list`, restore the backing file and run `dgfs backend scan` to auto-heal, or purge via `rm` / `dgfs fsck --prune-orphans`. |
 | Mounted backend skipped on another client | Either the principal's RBAC scope excludes that backend ID, or no local mount matched its `.dgfs-backend-id` UUID / NFS source. Pass `--map <name>=<local_path>` if mounted elsewhere. |

@@ -64,7 +64,7 @@ Every design decision in `dgfs` is governed by four philosophies, in strict prio
 
 ```
    Linux Apps (POSIX) ──► /mnt/dgfs (FUSE-over-io_uring buffer pools, read-only virtual root /)
-   CLI / Automation   ──► dgfs meta | search | clone | fsck | status (auto-discovers <mount>/.config)
+   CLI / Automation   ──► dgfs meta | search | clone | backend | fsck | status (auto-discovers <mount>/.config)
    Web Browser        ──► https://<node>:9443 (opt-in pure-Zig TLS 1.3 Web UI & POSIX File Manager)
    HPC / PyTorch      ──► libdgfs.so (Direct-Bypass C SDK)
                                          │
@@ -74,7 +74,7 @@ Every design decision in `dgfs` is governed by four philosophies, in strict prio
                   │  • GPFS coherence tokens + fcntl/flock/OFD  │
                   │  • R5 memory budget & Local NVMe O_DIRECT   │
                   │    WAL + Async S3 UploadPartCopy Materializer│
-                  │  • Real-time Linux inotify drift watcher    │
+                  │  • Recursive Linux inotify drift watcher    │
                   └──┬───────────────────┬───────────────────┬──┘
        pure-Zig HTTP/2 gRPC     ChaCha20-Poly1305      Data-in-Place Drivers
         (TiKV 1PC / Async)       Ed25519 Peer Mesh      (Verified Volume IDs)
@@ -99,6 +99,18 @@ Every design decision in `dgfs` is governed by four philosophies, in strict prio
 - **Configurable Orphan Policies (`prune` | `tombstone` | `keep`):** Control per-backend behavior when files or directories vanish directly from backing storage — automatically prune stale entries (`prune`), preserve all `key:value` provenance metadata under `_orphaned:true` with `ESTALE` on read and automatic self-healing if the backing file returns (`tombstone`), or alert-only without mutating TiKV (`keep`), paired with recursive local `inotify` watching and explicit `dgfs fsck --prune-orphans`.
 - **Online `fsck` & Distributed Quotas:** Non-disruptive integrity checker verifying inodes, dentries, `nlink`, orphan queues, backend bindings, materialization queues, user/group/project quotas, and metadata inverted indices — with `--repair` and `--prune-orphans` recovery.
 
+### Orphan & External-Delete Policies
+
+Because `dgfs` keeps files native data-in-place, external tools may delete files or directories directly on Local Disk, NFS, SMB, or S3. Each backend carries an Ed25519-signed `--orphan-policy` (changeable live via `dgfs backend policy`):
+
+| Policy | Behavior When Backing File/Dir Vanishes | Best For |
+|---|---|---|
+| **`prune`** *(default)* | Atomically unlinks vanished clean files and empty vanished subdirectories from TiKV (cleaning dentries, bindings, xattrs, and search indices). Local mounts detect nested deletes automatically via recursive `inotify`; remote mounts reconcile on `dgfs backend scan` or `GFS_WATCH_INTERVAL_MS`. | Scratch tiers and active dual-RW NFS/Local/S3 volumes where native deletes should mirror into `dgfs`. |
+| **`tombstone`** | Preserves the inode and **all `key:value` metadata**, flags `BINDING_FLAG_ORPHANED` + indexed `_orphaned:true` (`dgfs search '_orphaned:true'`), fails `open()`/`read()`/`write()` loudly with `ESTALE`, and **auto-heals** if the backing file reappears. Reap on demand via `rm` or `dgfs fsck --prune-orphans`. | AI, genomics, simulation, and compliance catalogs where provenance metadata must survive accidental backend deletions. |
+| **`keep`** | Never auto-mutates TiKV on external deletes; logs and counts `external_orphaned` alerts until an operator explicitly reaps confirmed-missing files via `dgfs fsck --prune-orphans`. | High-safety production mounts where transient backend/mount glitches must never trigger automatic metadata removal. |
+
+> **Fail-Safe Guarantee:** `Reconciler` and `dgfs fsck --prune-orphans` never reap files with dirty WAL overlays, pending moves, or transient I/O/network errors — only confirmed `FileNotFound` (`ENOENT`) responses from the backend.
+
 ---
 
 ## Verified Conformance & Test Gate
@@ -111,7 +123,7 @@ All integration conformance suites run against **real backends (zero mocks)** �
 | **`LTP fs`** (73 tests) | 73 / 73 | 73 / 73 | 73 / 73 | **100% PASS** (`0` exceptions) |
 | **`LTP syscalls`** (591 FS tests) | 591 / 591 | 591 / 591 | 591 / 591 | **100% PASS** (`0` product failures) |
 | **`xfstests -g quick`** (`generic/001`–`809`) | 100% PASS | 100% PASS | 100% PASS | **100% PASS** (`fsck clean=true` per test) |
-| **Per-Commit Release Gate** (`zig build gate -Drelease-gate=true`) | — | — | — | **514 / 514 PASS** (unit + model + fuzz + static rails, 0 leaks) |
+| **Per-Commit Release Gate** (`zig build gate -Drelease-gate=true`) | — | — | — | **515 / 515 PASS** (unit + model + fuzz + static rails, 0 leaks) |
 
 See [docs/gates/posix-ledger.md](docs/gates/posix-ledger.md) and [docs/evidence/rung-10-posix-crucible.md](docs/evidence/rung-10-posix-crucible.md) for the full adjudicated ledger.
 
